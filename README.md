@@ -12,6 +12,8 @@ Flash the latest release directly from Chrome or Edge:
 
 [Open Circle A1 Monitor Web Installer](https://okichpoky.github.io/circle-a1-monitor/web-installer/)
 
+The prebuilt binary in the web installer is still the upstream `0.11.16` build until the first Circle A1 Monitor release is published.
+
 ## Gallery
 
 | Printing | Setup |
