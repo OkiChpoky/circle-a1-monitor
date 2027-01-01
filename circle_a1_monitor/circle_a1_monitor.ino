@@ -20,8 +20,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.13.2"
-#define FW_DISPLAY_VERSION "0.13.2"
+#define FW_VERSION "0.13.3"
+#define FW_DISPLAY_VERSION "0.13.3"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -1565,6 +1565,10 @@ bool mqttSendConnect() {
   mqttTxString(clientId);
   mqttTxString("bblp");
   mqttTxString(cfg.printerAccessCode);
+  Serial.print("MQTT CONNECT packet: ");
+  Serial.print(mqttTxLen);
+  Serial.print(" bytes, client id: ");
+  Serial.println(clientId);
   return mqttTxFlush();
 }
 
@@ -1654,6 +1658,8 @@ bool mqttConnect() {
   unsigned long start = millis();
 
   while (millis() - start < 6000) {
+    if (!mqttClient.connected()) break;
+
     while (mqttClient.available() > 0 && got < 4) {
       connack[got++] = (uint8_t)mqttClient.read();
       if (got == 2) {
