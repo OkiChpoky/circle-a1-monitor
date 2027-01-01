@@ -20,8 +20,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.13.3"
-#define FW_DISPLAY_VERSION "0.13.3"
+#define FW_VERSION "0.13.4"
+#define FW_DISPLAY_VERSION "0.13.4"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -1909,6 +1909,7 @@ bool isFinishRaw() {
 }
 
 bool isPrinting() {
+  if (data.status == "failed") return false;
   return (data.phase == "printing" ||
           data.phase == "Printing" ||
           statusPaused()) && !objectDetection();
@@ -2509,6 +2510,10 @@ void updateUi() {
     arcValue = 100;
     arcColor = (nowSec % 2 == 0) ? lv_color_hex(0x00AE42) : lv_color_hex(0x303030);
 
+  } else if (data.status == "failed") {
+    arcValue = 100;
+    arcColor = lv_color_hex(0xF5272A);
+
   } else if (objectDetection()) {
     arcValue = 100;
     arcColor = (nowSec % 2 == 0) ? lv_color_hex(0xF5272A) : lv_color_hex(0x303030);
@@ -2524,11 +2529,11 @@ void updateUi() {
     arcColor = lv_color_hex(0x00AE42);
 
   } else if (isOfflineState()) {
-    arcValue = ((nowSec % 60) * 100) / 59;
+    arcValue = 100;
     arcColor = lv_color_hex(0x8E8E93);
 
   } else if (isIdleOrOffline()) {
-    arcValue = ((nowSec % 60) * 100) / 59;
+    arcValue = 100;
     arcColor = lv_color_hex(0x00AE42);
 
   } else {
@@ -2570,6 +2575,19 @@ void updateUi() {
 
     lv_obj_clear_flag(center_label, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+
+  } else if (data.status == "failed") {
+    layoutServiceScreen();
+
+    lv_label_set_text(center_label, "");
+    lv_label_set_text(preparing_label, preparingText().c_str());
+    String err = data.printError != 0 ? "Err " + String(data.printError) : "";
+    lv_label_set_text(bottom_label, err.c_str());
+    lv_label_set_text(temps_label, "");
+    lv_label_set_text(detail_label, "");
+
+    lv_obj_add_flag(center_label, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
 
   } else if (isPrinting()) {
     layoutPrintingScreen();
