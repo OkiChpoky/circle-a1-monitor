@@ -22,13 +22,12 @@ not use Home Assistant.**
 - [x] **Document TLS expectations.** README states that the web UI and HA use
   plain HTTP/WS for now.
 
-## P1 — Replace Home Assistant with direct Bambu MQTT (next)
+## P1 — Replace Home Assistant with direct Bambu MQTT (done in 0.13.0)
 
 **Decision:** Home Assistant support is removed entirely, not kept as a
 fallback. No further HA testing is planned. HA-specific P1/P2 items from the
 v0.11.16 review (REST/WS JSON filters, entity duplicate slots, entity search
-scanner, WS stale-data indicator) become obsolete and are dropped with the HA
-layer.
+scanner, WS stale-data indicator) were dropped with the HA layer.
 
 **Target and constraints:** the printer is a Bambu Lab A1 that stays in cloud
 mode so Bambu Handy keeps working; LAN Only Mode is not an option. Reading the
@@ -43,36 +42,35 @@ additional subscriber and returns the full report after `pushall`
 `subtask_name`, `print_error`, `hms`, `ams.ams[]` for AMS Lite, `vt_tray` for
 the external spool).
 
-- [ ] **Remove the HA layer.** Delete config fields `haUrl`, `haToken` and the
-  ten `entity*` fields; REST/WebSocket clients (`readInitialStates`,
-  `readOneInitialState`, `connectWebSocket`, `onWsMessage`, `handleWsStateChanged`,
-  URL helpers); `/ha-entities`, `/ha-entity-search` routes and handlers; the
-  entity section/autocomplete in the portal JS; HA rows in diagnostics;
-  `ArduinoWebsockets` and `HTTPClient` includes/dependencies. Update README,
-  `docs/build.md` (drop ArduinoWebsockets) and remove the HA section.
-- [ ] **Printer settings in the web UI/NVS.** Replace HA fields with printer
-  IP, serial and access code (blank keeps stored value), validation; keep the
-  Web UI password, WiFi, timezone and OTA settings. Factory reset also clears
-  printer settings.
-- [ ] **MQTT over TLS client on ESP32-C3.** `WiFiClientSecure` with
-  `setInsecure()` (printer certificate is self-signed), port 8883, user
-  `bblp` + access code, MQTT 3.1.1; connect, subscribe to
-  `device/<serial>/report`, send `{"pushing":{"sequence_id":"1","command":"pushall"}}`
-  to `device/<serial>/request`, PINGREQ keepalive, reconnect with backoff.
-  Non-blocking in `loop()`, JSON parsed with an ArduinoJson filter.
-- [ ] **Map Bambu status to `PrinterData` and the UI.** `gcode_state` and
+- [x] **Remove the HA layer.** Deleted config fields `haUrl`, `haToken` and all
+  `entity*` fields; REST/WebSocket clients, `/ha-entities`,
+  `/ha-entity-search`, entity section/autocomplete JS and HA diagnostic rows;
+  `ArduinoWebsockets` and `HTTPClient` includes/dependencies. README and
+  `docs/build.md` updated.
+- [x] **Printer settings in the web UI/NVS.** Printer IP, serial and access
+  code replace the HA fields (blank keeps the stored value), with validation;
+  Web UI password, WiFi, timezone and OTA settings are unchanged. Factory reset
+  also clears printer settings.
+- [x] **MQTT over TLS client on ESP32-C3.** `WiFiClientSecure` with
+  `setInsecure()`, port 8883, user `bblp` + access code, MQTT 3.1.1; connect,
+  subscribe to `device/<serial>/report`, send
+  `{"pushing":{"sequence_id":"1","command":"pushall"}}` to
+  `device/<serial>/request`, PINGREQ keepalive, reconnect with backoff.
+  Non-blocking in `loop()`, JSON parsed with an ArduinoJson filter, 8 KB RX
+  buffer (full reports with AMS fit).
+- [x] **Map Bambu status to `PrinterData` and the UI.** `gcode_state` and
   `stg_cur` (A1 stage table; `255` = idle) → status/preparing text,
   `mc_percent`, `mc_remaining_time` → finish time (local time + remaining
-  minutes), `layer_num` / `total_layer_num`, `nozzle_temper` / `bed_temper`
-  with targets, filament from AMS Lite trays / `vt_tray` (type + color),
-  `print_error` / `hms` for error screens. Filament weight is not available
-  and should be dropped. Adapt status/printing/finish logic to Bambu states
-  (`IDLE`, `PREPARE`, `RUNNING`, `PAUSE`, `FINISH`, `FAILED`).
+  minutes), `layer_num` / `total_layer_num`, `nozzle_temper` / `bed_temper`,
+  filament from active AMS tray / `vt_tray`, `print_error`. Filament weight
+  dropped. Finish state now maps to idle, so the Finish screen expires into the
+  clock instead of "Preparing".
 - [ ] **Measure memory on the C3 after enabling TLS.** Check free heap with
-  LVGL running (reference build before MQTT: 187 KB free static RAM), tune
-  LVGL config/buffers if needed, run a stability test.
-- [ ] **Update docs and web installer** for direct Bambu setup; remove HA
-  mentions; keep WPS setup instructions.
+  LVGL running (reference build before MQTT: 187 KB free static RAM; 0.13.0:
+  ~183 KB with 4 KB RX buffer, ~179 KB with 8 KB), tune LVGL config/buffers if
+  TLS handshake lacks memory, run a stability test on hardware.
+- [x] **Update docs and web installer** for direct Bambu setup; HA mentions
+  removed; WPS setup instructions kept.
 
 ## P2 — Reliability and UX
 
@@ -96,14 +94,16 @@ the external spool).
   loss should reopen the setup portal.
 - [ ] **Signal stale data when MQTT is down.** If the printer connection is
   lost, the display should show a retry/service screen instead of a frozen
-  "Printing 42%".
+  "Printing 42%". *Implemented in 0.13.0 (`MQTT Link` service screen).*
 - [ ] **Handle the `finish` state after the 30 s Finish screen expires.**
   `statusText()` must not fall through to "Preparing" when the print is done.
+  *Fixed in 0.13.0: `FINISH` maps to the idle phase, so the clock screen shows.*
 - [ ] **Web UI password discoverability.** Add a physical-access way to see
   the generated Web password (e.g. serial command `pass`, or show it briefly
   at boot), since a device with an existing NVS config does not display it.
-- [ ] **Validate configuration input:** printer IP format, serial, access code;
-  reject `inf`/`nan` in numeric parsing; escape control characters in JSON.
+- [ ] **Validate configuration input:** printer IP format, serial, access code
+  (implemented in 0.13.0); still open: escaping control characters in JSON
+  output.
 
 ## P3 — Performance, cleanup, build
 

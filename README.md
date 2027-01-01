@@ -2,9 +2,9 @@
 
 ![Circle A1 Monitor printing render](docs/images/hero-render.jpg)
 
-Circle A1 Monitor is a small ESP32-C3 companion display for Bambu Lab printers exposed through Home Assistant entities. It uses a round GC9A01 TFT display, connects to Home Assistant over REST and WebSocket, and shows printer state, progress, finish time, temperatures, layers, and filament information.
+Circle A1 Monitor is a small ESP32-C3 companion display for a Bambu Lab A1. It uses a round GC9A01 TFT display, connects directly to the printer over local MQTT (TLS, port 8883), and shows printer state, progress, finish time, temperatures, layers, and filament information.
 
-The device includes a local web configuration portal, WiFi scanning, Home Assistant entity search, timezone selection, OTA support, and a factory reset option.
+The device includes a local web configuration portal, WiFi scanning, WPS setup, timezone selection, OTA support, and a factory reset option. Home Assistant is not required.
 
 ## Web Installer
 
@@ -54,10 +54,8 @@ Install these libraries in Arduino IDE:
 - WiFi
 - WebServer
 - Preferences
-- HTTPClient
 - ArduinoOTA
 - ArduinoJson
-- ArduinoWebsockets
 - SPI
 - Adafruit GFX Library
 - Adafruit GC9A01A
@@ -76,10 +74,9 @@ See [Building](docs/build.md) for the reproducible `arduino-cli` toolchain setup
    - IP address: `192.168.4.1`
 3. Note the web interface credentials shown on the device display: user `admin` and the generated Web password (line `WEB: ...`). The same credentials are printed to the serial console on boot (`Web UI login: admin / ...`).
 4. Open `http://192.168.4.1` in a browser and log in with those credentials.
-5. Enter WiFi, Home Assistant URL, and a long-lived access token. Password fields are empty by default: leave them blank to keep the stored value, or enter a new value to replace it. Set an OTA password if you want OTA updates enabled.
+5. Enter WiFi and printer settings: printer IP, serial number, and access code. Password fields are empty by default: leave them blank to keep the stored value, or enter a new value to replace it. Set an OTA password if you want OTA updates enabled.
 6. Save and let the device restart. If you changed the Web UI password, log in again with the new one.
-7. Reconnect to your normal WiFi network, find the device IP address in your router or network device list, then open the configuration page again.
-8. Select Home Assistant printer entities using the autocomplete fields.
+7. Reconnect to your normal WiFi network, find the device IP address in your router or network device list, then open the configuration page again. The display shows the printer state once the local MQTT connection is established.
 
 ### WPS setup (alternative)
 
@@ -91,22 +88,23 @@ If your router supports WPS Push Button Configuration (2.4 GHz), the WiFi creden
 
 Note: the setup access point is shut down while WPS is running. Routers with WPS disabled are not supported by this method.
 
-## Home Assistant
+## Printer Connection
 
-The firmware expects printer data to be available as Home Assistant entities. The exact entity names depend on your Bambu Lab integration and language settings.
+The firmware connects directly to the printer's local MQTT broker:
 
-Common entity types include:
+- TCP port `8883` with TLS (the printer uses a self-signed certificate; verification is disabled in the firmware).
+- MQTT user `bblp`, password: the printer access code.
+- Topics: subscribe to `device/<serial>/report`, send a `pushall` request to `device/<serial>/request` after connecting.
 
-- current phase
-- print status
-- print progress
-- active filament slot
-- finish time
-- nozzle temperature
-- bed temperature
-- current layer
-- total layers
-- filament weight
+The printer stays in cloud mode, so Bambu Handy keeps working; the display is just one more read-only MQTT client. LAN Only Mode is not required. The device must be able to reach the printer IP on TCP 8883 (routing/firewall between network segments must allow it).
+
+Where to get the values:
+
+- **Printer IP**: from your router or the printer network settings.
+- **Serial number**: on the printer display (`Settings → Device`) or label.
+- **Access code**: on the printer display (`Settings → Network → LAN Only Mode` shows the code; do not enable LAN-only mode) or from the Bambu cloud account (the `bind` API returns `dev_access_code`).
+
+Displayed data: gcode state, stage (`stg_cur`), progress, remaining time → finish time, layers, nozzle/bed temperatures, filament type from the active AMS tray or external spool, and print error code. Filament weight is not available over local MQTT.
 
 ## Firmware Releases
 
@@ -117,13 +115,13 @@ See [Web Flasher Setup](docs/web-flasher.md) for the release workflow.
 ## Security Notes
 
 - The web configuration page requires HTTP Basic authentication: user `admin` and a Web UI password. The password is generated on first boot, shown on the device display during setup and printed to the serial console; it can be changed in the configuration page.
-- All web traffic is plain HTTP. Basic auth credentials, the HA token and the WiFi password are not encrypted over the network, so use the device only on a trusted LAN and never expose it to the public internet.
-- Stored WiFi password, HA token and OTA password are never sent back to the browser. Leaving a field blank keeps the current value.
+- All web traffic is plain HTTP. Basic auth credentials, the WiFi password, the printer access code and the OTA password are not encrypted over the network, so use the device only on a trusted LAN and never expose it to the public internet.
+- Stored WiFi password, printer access code and OTA password are never sent back to the browser. Leaving a field blank keeps the current value.
 - OTA updates are disabled until an OTA password is set; without it the OTA service is not started. Use "Disable OTA updates" to clear the password.
-- The Home Assistant long-lived token is stored on the device in NVS (plaintext).
+- The printer access code is stored on the device in NVS (plaintext).
+- The local MQTT connection uses TLS without certificate verification because the printer certificate is self-signed.
 - Use a private, trusted WiFi network.
-- Home Assistant communication uses plain `http://` / `ws://` in this version; `https://` / `wss://` are not supported yet.
-- Factory reset clears WiFi, Home Assistant, OTA, Web UI password, timezone, and entity settings; a new Web UI password is generated on the next boot.
+- Factory reset clears WiFi, printer, OTA, Web UI password, and timezone settings; a new Web UI password is generated on the next boot.
 
 ## Credits
 

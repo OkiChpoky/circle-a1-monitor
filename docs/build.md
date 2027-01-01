@@ -39,14 +39,14 @@ Install into the Arduino user libraries directory (`~/Arduino/libraries`):
 | Library | Version | Source | Commit |
 | --- | --- | --- | --- |
 | ArduinoJson | 6.21.5 | <https://github.com/bblanchon/ArduinoJson> (tag `v6.21.5`) | `40ee05c` |
-| ArduinoWebsockets | 0.5.4 | <https://github.com/gilmaimon/ArduinoWebsockets> | `26eecea` |
 | Adafruit GFX Library | 2.0.1 | <https://github.com/adafruit/Adafruit-GFX-Library> | `b64896f` |
 | Adafruit BusIO | 1.17.4 | <https://github.com/adafruit/Adafruit_BusIO> | `3b83642` |
 | Adafruit GC9A01A | 1.2.0 | <https://github.com/adafruit/Adafruit_GC9A01A> | `e742c29` |
 | lvgl | 9.4.0 | <https://github.com/lvgl/lvgl> (tag `v9.4.0`) | `c016f72` |
 
 LVGL is configured by `circle_a1_monitor/lv_conf.h` (Montserrat 16/20/28/48
-fonts enabled), so no `lv_conf.h` is needed next to the lvgl library.
+fonts enabled), so no `lv_conf.h` is needed next to the lvgl library. The MQTT
+client uses `WiFiClientSecure`, which ships with the ESP32 core.
 
 ## Build
 
@@ -81,6 +81,6 @@ flashed at offset `0` or published under `web-installer/firmware/` (see
   entry from the `3.3.13` `toolsDependencies` in the cached
   `~/.arduino15/package_esp32_index.json`, and the libraries can be cloned
   from the repositories above. Building does not need those Arduino indexes.
-- Reference build (`0.12.0`, ESP32 core 3.3.13): 1,792,607 bytes flash (56% of
-  the `huge_app` partition), 140,228 bytes static RAM (42%), ~187 KB left for
-  heap.
+- Reference build (`0.13.0`, ESP32 core 3.3.13, direct Bambu MQTT/TLS):
+  1,744,621 bytes flash (55% of the `huge_app` partition), 148,532 bytes static
+  RAM (45%), ~179 KB left for heap.

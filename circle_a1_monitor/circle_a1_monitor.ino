@@ -1,10 +1,9 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
-#include <HTTPClient.h>
 #include <ArduinoOTA.h>
 #include <ArduinoJson.h>
-#include <ArduinoWebsockets.h>
+#include <WiFiClientSecure.h>
 
 #include <SPI.h>
 #include <Adafruit_GFX.h>
@@ -17,13 +16,12 @@
 #include "esp_wifi.h"
 #include "esp_idf_version.h"
 
-using namespace websockets;
 
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.12.2"
-#define FW_DISPLAY_VERSION "0.12.2"
+#define FW_VERSION "0.13.0"
+#define FW_DISPLAY_VERSION "0.13.0"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -41,49 +39,37 @@ static lv_display_t *disp;
 static lv_color_t draw_buf[240 * 40];
 
 /**********************************************************
- * WEB SERVER / STORAGE / WEBSOCKET OBJECTS
+ * WEB SERVER / STORAGE / MQTT OBJECTS
  **********************************************************/
 WebServer server(80);
 Preferences prefs;
-WebsocketsClient wsClient;
+WiFiClientSecure mqttClient;
 
 /**********************************************************
  * CONFIGURATION STRUCTURE
  *
  * Ukládá:
  * - WiFi údaje
- * - Home Assistant URL
- * - Long Lived Token
- * - entity tiskárny
+ * - tiskárna (IP, sériové číslo, access code)
+ * - OTA a Web UI hesla
+ * - časová zóna
  **********************************************************/
 struct Config {
   String wifiSsid;
   String wifiPass;
-  String haUrl;
-  String haToken;
+  String printerIp;
+  String printerSerial;
+  String printerAccessCode;
   String otaPass;
   String webPass;
   String tzName;
   String tzPosix;
-
-  String entityPhase;
-  String entityStatus;
-  String entityProgress;
-  String entityFilament;
-  String entityFinishTime;
-  String entityNozzleTemp;
-  String entityBedTemp;
-  String entityCurrentLayer;
-  String entityTotalLayers;
-  String entityFilamentWeight;
 };
 
 /**********************************************************
  * PRINTER DATA STRUCTURE
  *
- * Aktuální hodnoty z Home Assistantu.
- * Plní se jednorázově přes REST při startu
- * a potom živě přes WebSocket.
+ * Aktuální hodnoty z Bambu Lab tiskárny (lokální MQTT).
  **********************************************************/
 struct PrinterData {
   String phase = "";
@@ -96,7 +82,8 @@ struct PrinterData {
   float bedTemp = NAN;
   float currentLayer = NAN;
   float totalLayers = NAN;
-  float filamentWeight = NAN;
+
+  int printError = 0;
 };
 
 Config cfg;
@@ -116,30 +103,30 @@ const char* apPass = "circlea1mon";
  **********************************************************/
 unsigned long lastTick = 0;
 unsigned long lastUiUpdate = 0;
-unsigned long lastWsReconnectAttempt = 0;
 
 const unsigned long uiUpdateInterval = 200;
-const unsigned long wsReconnectInterval = 5000;
-const unsigned long initialStateTotalTimeout = 7000;
-const int initialStateRequestTimeout = 900;
 
 const char* defaultTzName = "UTC+1 - Czech Republic, Germany, France, Italy";
 const char* defaultTzPosix = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 bool portalMode = false;
-bool wsAuthenticated = false;
-bool wsSubscribed = false;
-bool firstHaReadDone = false;
+bool printerDataSeen = false;
 bool uiDirty = true;
-bool haAuthInvalid = false;
-bool wsConnectFailed = false;
 bool otaReady = false;
 bool otaActive = false;
 
-int wsNextId = 1;
-int wsSubscribeId = 0;
 int otaProgress = 0;
 String csrfToken = "";
+
+bool mqttConnected = false;
+bool mqttAuthFailed = false;
+bool mqttSubscribed = false;
+unsigned long mqttLastAttemptMs = 0;
+unsigned long mqttRetryDelayMs = 0;
+unsigned long mqttAttemptCount = 0;
+unsigned long mqttLastMessageMs = 0;
+unsigned long mqttLastPingMs = 0;
+String mqttClientId = "";
 
 bool wpsActive = false;
 volatile bool wpsSucceeded = false;
@@ -221,6 +208,8 @@ lv_obj_t *detail_label;
 void serviceDisplayDuringSetup(uint16_t waitMs = 2);
 void showBootMessage(String title, String detail = "");
 void normalizeTimeZoneConfig();
+bool printerConfigured();
+bool isValidIpv4(String value);
 
 /**********************************************************
  * TIME HELPER
@@ -263,24 +252,13 @@ void loadConfig() {
 
   cfg.wifiSsid = prefs.getString("wifi_ssid", "");
   cfg.wifiPass = prefs.getString("wifi_pass", "");
-  cfg.haUrl = prefs.getString("ha_url", "");
-  cfg.haToken = prefs.getString("ha_token", "");
+  cfg.printerIp = prefs.getString("prn_ip", "");
+  cfg.printerSerial = prefs.getString("prn_serial", "");
+  cfg.printerAccessCode = prefs.getString("prn_code", "");
   cfg.otaPass = prefs.getString("ota_pass", "");
   cfg.webPass = prefs.getString("web_pass", "");
   cfg.tzName = prefs.getString("tz_name", defaultTzName);
   cfg.tzPosix = prefs.getString("tz_posix", defaultTzPosix);
-
-  cfg.entityPhase = prefs.getString("ent_phase", "");
-  cfg.entityStatus = prefs.getString("ent_status", "");
-  cfg.entityProgress = prefs.getString("ent_progress", "");
-  cfg.entityFilament = prefs.getString("ent_filament", "");
-  cfg.entityFinishTime = prefs.getString("ent_finish", "");
-  cfg.entityNozzleTemp = prefs.getString("ent_nozzle", "");
-  cfg.entityBedTemp = prefs.getString("ent_bed", "");
-  cfg.entityCurrentLayer = prefs.getString("ent_layer", "");
-  cfg.entityTotalLayers = prefs.getString("ent_layers", "");
-  cfg.entityFilamentWeight = prefs.getString("ent_weight", "");
-
   prefs.end();
 
   normalizeTimeZoneConfig();
@@ -303,24 +281,13 @@ void saveConfig() {
 
   prefs.putString("wifi_ssid", cfg.wifiSsid);
   prefs.putString("wifi_pass", cfg.wifiPass);
-  prefs.putString("ha_url", cfg.haUrl);
-  prefs.putString("ha_token", cfg.haToken);
+  prefs.putString("prn_ip", cfg.printerIp);
+  prefs.putString("prn_serial", cfg.printerSerial);
+  prefs.putString("prn_code", cfg.printerAccessCode);
   prefs.putString("ota_pass", cfg.otaPass);
   prefs.putString("web_pass", cfg.webPass);
   prefs.putString("tz_name", cfg.tzName);
   prefs.putString("tz_posix", cfg.tzPosix);
-
-  prefs.putString("ent_phase", cfg.entityPhase);
-  prefs.putString("ent_status", cfg.entityStatus);
-  prefs.putString("ent_progress", cfg.entityProgress);
-  prefs.putString("ent_filament", cfg.entityFilament);
-  prefs.putString("ent_finish", cfg.entityFinishTime);
-  prefs.putString("ent_nozzle", cfg.entityNozzleTemp);
-  prefs.putString("ent_bed", cfg.entityBedTemp);
-  prefs.putString("ent_layer", cfg.entityCurrentLayer);
-  prefs.putString("ent_layers", cfg.entityTotalLayers);
-  prefs.putString("ent_weight", cfg.entityFilamentWeight);
-
   prefs.end();
 }
 
@@ -489,16 +456,6 @@ String jsonEscape(String value) {
   return value;
 }
 
-String normalizedUrl(String rawUrl) {
-  rawUrl.trim();
-
-  if (rawUrl.endsWith("/")) {
-    rawUrl.remove(rawUrl.length() - 1);
-  }
-
-  return rawUrl;
-}
-
 String posixTzForName(String name) {
   if (name == "UTC-10 - Hawaii") return "HST10";
   if (name == "UTC-9 - Alaska") return "AKST9AKDT,M3.2.0,M11.1.0";
@@ -593,10 +550,29 @@ void normalizeTimeZoneConfig() {
   }
 }
 
-String buildRestStatesUrlFor(String haUrl) {
-  String url = normalizedUrl(haUrl);
-  url += "/api/states";
-  return url;
+bool isValidIpv4(String value) {
+  int parts = 0;
+  int current = 0;
+  bool hasDigit = false;
+
+  for (size_t i = 0; i < value.length(); i++) {
+    char c = value[i];
+    if (c == '.') {
+      if (!hasDigit) return false;
+      parts++;
+      current = 0;
+      hasDigit = false;
+      if (parts > 3) return false;
+    } else if (c >= '0' && c <= '9') {
+      current = current * 10 + (c - '0');
+      if (current > 255) return false;
+      hasDigit = true;
+    } else {
+      return false;
+    }
+  }
+
+  return parts == 3 && hasDigit;
 }
 
 String htmlPage() {
@@ -647,12 +623,16 @@ label{display:block;margin-top:10px;}
 <input id="wifi_pass" name="wifi_pass" type="password" value="" placeholder="Leave blank to keep current">
 <button class="secondary" type="button" onclick="togglePassword('wifi_pass',this)">Show password</button>
 
-<label>Home Assistant URL</label>
-<input name="ha_url" value="%HA_URL%">
+<label>Printer IP</label>
+<input name="prn_ip" value="%PRN_IP%" placeholder="192.168.1.97">
 
-<label>Long Lived Token</label>
-<input id="ha_token" name="ha_token" type="password" value="" placeholder="Leave blank to keep current">
-<button class="secondary" type="button" onclick="togglePassword('ha_token',this)">Show token</button>
+<label>Printer Serial</label>
+<input name="prn_serial" value="%PRN_SERIAL%" placeholder="03900D680636449">
+
+<label>Printer Access Code</label>
+<input id="prn_code" name="prn_code" type="password" value="" placeholder="Leave blank to keep current">
+<button class="secondary" type="button" onclick="togglePassword('prn_code',this)">Show code</button>
+<p class="small">Local MQTT (port 8883) must be reachable from the device. The printer stays in cloud mode and Bambu Handy keeps working.</p>
 
 <label>OTA Password</label>
 <input id="ota_pass" name="ota_pass" type="password" value="" placeholder="Leave blank to keep current">
@@ -673,7 +653,6 @@ label{display:block;margin-top:10px;}
 <input id="tz_posix" name="tz_posix" value="%TZ_POSIX%">
 <p class="small">Used for clock and finish time conversion. Choose Custom to edit manually.</p>
 
-%ENTITY_SECTION%
 
 <button type="submit">Save and Restart</button>
 </form>
@@ -698,11 +677,10 @@ function togglePassword(id,button){
     button.textContent='Hide';
   }else{
     input.type='password';
-    button.textContent=id==='ha_token'?'Show token':'Show password';
+    button.textContent=id==='prn_code'?'Show code':'Show password';
   }
 }
 
-%ENTITY_SCRIPT%
 
 const tzOptions=[
   {label:'UTC-10 - Hawaii',region:'Americas / Pacific',keywords:'hawaii honolulu pacific',posix:'HST10'},
@@ -882,163 +860,6 @@ window.addEventListener('load',setupTimeZoneAutocomplete);
 </html>
 )rawliteral";
 
-  String entitySection = "";
-  String entityScript = "";
-  bool hasAnyEntityConfig = !cfg.entityPhase.isEmpty() ||
-                            !cfg.entityStatus.isEmpty() ||
-                            !cfg.entityProgress.isEmpty() ||
-                            !cfg.entityFilament.isEmpty() ||
-                            !cfg.entityFinishTime.isEmpty() ||
-                            !cfg.entityNozzleTemp.isEmpty() ||
-                            !cfg.entityBedTemp.isEmpty() ||
-                            !cfg.entityCurrentLayer.isEmpty() ||
-                            !cfg.entityTotalLayers.isEmpty() ||
-                            !cfg.entityFilamentWeight.isEmpty();
-  bool haReadyForEntityConfig = wsAuthenticated ||
-                                wsSubscribed ||
-                                firstHaReadDone ||
-                                hasAnyEntityConfig;
-  bool showEntityConfig = !portalMode &&
-                          WiFi.status() == WL_CONNECTED &&
-                          !cfg.haUrl.isEmpty() &&
-                          !cfg.haToken.isEmpty() &&
-                          haReadyForEntityConfig;
-
-  if (showEntityConfig) {
-    entitySection = R"rawliteral(
-<div id="ha_status" class="status"></div>
-<div id="entity_suggestions" class="suggestions"></div>
-
-<label>Phase Entity</label>
-<input class="entity-input" name="ent_phase" value="%ENT_PHASE%">
-
-<label>Print Status Entity</label>
-<input class="entity-input" name="ent_status" value="%ENT_STATUS%">
-
-<label>Progress Entity</label>
-<input class="entity-input" name="ent_progress" value="%ENT_PROGRESS%">
-
-<label>Filament Entity</label>
-<input class="entity-input" name="ent_filament" value="%ENT_FILAMENT%">
-
-<label>Finish Time Entity</label>
-<input class="entity-input" name="ent_finish" value="%ENT_FINISH%">
-
-<label>Nozzle Temp Entity</label>
-<input class="entity-input" name="ent_nozzle" value="%ENT_NOZZLE%">
-
-<label>Bed Temp Entity</label>
-<input class="entity-input" name="ent_bed" value="%ENT_BED%">
-
-<label>Current Layer Entity</label>
-<input class="entity-input" name="ent_layer" value="%ENT_LAYER%">
-
-<label>Total Layers Entity</label>
-<input class="entity-input" name="ent_layers" value="%ENT_LAYERS%">
-
-<label>Filament Weight Entity</label>
-<input class="entity-input" name="ent_weight" value="%ENT_WEIGHT%">
-)rawliteral";
-
-    entityScript = R"rawliteral(
-let entitySearchTimer=null;
-let activeEntityInput=null;
-
-function renderEntitySuggestions(entities){
-  const box=document.getElementById('entity_suggestions');
-  box.innerHTML='';
-
-  if(!activeEntityInput||entities.length===0){
-    box.style.display='none';
-    return;
-  }
-
-  entities.forEach(e=>{
-    const row=document.createElement('div');
-    row.className='suggestion';
-    row.textContent=e.entity_id;
-
-    if(e.name){
-      const small=document.createElement('small');
-      small.textContent=e.name;
-      row.appendChild(small);
-    }
-
-    row.addEventListener('mousedown',ev=>{
-      ev.preventDefault();
-      activeEntityInput.value=e.entity_id;
-      box.style.display='none';
-      document.getElementById('ha_status').textContent='Selected '+e.entity_id;
-    });
-
-    box.appendChild(row);
-  });
-
-  activeEntityInput.insertAdjacentElement('afterend',box);
-  box.style.display='block';
-}
-
-async function searchHaEntities(q){
-  const status=document.getElementById('ha_status');
-
-  if(q.length<2){
-    renderEntitySuggestions([]);
-    return;
-  }
-
-  status.textContent='Searching "'+q+'"...';
-
-  try{
-    const params=new URLSearchParams({q:q,csrf:CSRF});
-    const res=await fetch('/ha-entity-search?'+params.toString());
-    if(!res.ok){
-      const msg=await res.text();
-      throw new Error(msg||('HTTP '+res.status));
-    }
-    const entities=await res.json();
-    renderEntitySuggestions(entities);
-    status.textContent=entities.length?entities.length+' matches':'No matches';
-  }catch(e){
-    status.textContent='HA search failed: '+e.message;
-  }
-}
-
-function setupEntityAutocomplete(){
-  document.querySelectorAll('.entity-input').forEach(input=>{
-    input.addEventListener('focus',()=>{
-      activeEntityInput=input;
-    });
-    input.addEventListener('input',()=>{
-      activeEntityInput=input;
-      const q=input.value.trim();
-      clearTimeout(entitySearchTimer);
-      entitySearchTimer=setTimeout(()=>searchHaEntities(q),350);
-    });
-  });
-
-  document.addEventListener('click',ev=>{
-    const entityBox=document.getElementById('entity_suggestions');
-    if(ev.target!==activeEntityInput&&!entityBox.contains(ev.target)){
-      entityBox.style.display='none';
-    }
-
-    const wifiBox=document.getElementById('wifi_suggestions');
-    const wifiInput=document.getElementById('wifi_ssid');
-    if(ev.target!==wifiInput&&!wifiBox.contains(ev.target)){
-      wifiBox.style.display='none';
-    }
-  });
-}
-
-window.addEventListener('load',setupEntityAutocomplete);
-)rawliteral";
-  } else {
-    entitySection = "<p class='small'>Save WiFi and Home Assistant settings first. Entity setup will appear after the device reconnects.</p>";
-  }
-
-  page.replace("%ENTITY_SECTION%", entitySection);
-  page.replace("%ENTITY_SCRIPT%", entityScript);
-
   page.replace("%CSRF%", csrfToken);
   page.replace("%OTA_STATUS%", cfg.otaPass.isEmpty() ? "disabled (no password set)" : "enabled (password set)");
 
@@ -1046,21 +867,10 @@ window.addEventListener('load',setupEntityAutocomplete);
   page.replace("%FW_DISPLAY_VERSION%", FW_DISPLAY_VERSION);
 
   page.replace("%WIFI_SSID%", htmlEscape(cfg.wifiSsid));
-  page.replace("%HA_URL%", htmlEscape(cfg.haUrl));
+  page.replace("%PRN_IP%", htmlEscape(cfg.printerIp));
+  page.replace("%PRN_SERIAL%", htmlEscape(cfg.printerSerial));
   page.replace("%TZ_NAME%", htmlEscape(cfg.tzName));
   page.replace("%TZ_POSIX%", htmlEscape(cfg.tzPosix));
-
-  page.replace("%ENT_PHASE%", htmlEscape(cfg.entityPhase));
-  page.replace("%ENT_STATUS%", htmlEscape(cfg.entityStatus));
-  page.replace("%ENT_PROGRESS%", htmlEscape(cfg.entityProgress));
-  page.replace("%ENT_FILAMENT%", htmlEscape(cfg.entityFilament));
-  page.replace("%ENT_FINISH%", htmlEscape(cfg.entityFinishTime));
-  page.replace("%ENT_NOZZLE%", htmlEscape(cfg.entityNozzleTemp));
-  page.replace("%ENT_BED%", htmlEscape(cfg.entityBedTemp));
-  page.replace("%ENT_LAYER%", htmlEscape(cfg.entityCurrentLayer));
-  page.replace("%ENT_LAYERS%", htmlEscape(cfg.entityTotalLayers));
-  page.replace("%ENT_WEIGHT%", htmlEscape(cfg.entityFilamentWeight));
-
   return page;
 }
 
@@ -1070,7 +880,7 @@ window.addEventListener('load',setupEntityAutocomplete);
  * Jednoduchá diagnostická stránka:
  * - IP adresa
  * - WiFi RSSI
- * - stav WebSocketu
+ * - stav MQTT
  * - aktuální data tiskárny
  **********************************************************/
 String diagnosticsPage() {
@@ -1117,14 +927,13 @@ a{color:#00AE42;text-decoration:none;}
   addRow("IP", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString());
   addRow("RSSI", WiFi.status() == WL_CONNECTED ? String(WiFi.RSSI()) + " dBm" : "-");
   addRow("Free heap", String(ESP.getFreeHeap()));
-  addRow("HA URL", cfg.haUrl);
-  addRow("HA Auth Invalid", haAuthInvalid ? "Yes" : "No");
+  addRow("Printer IP", cfg.printerIp.isEmpty() ? "Not set" : cfg.printerIp);
+  addRow("Printer Serial", cfg.printerSerial.isEmpty() ? "Not set" : cfg.printerSerial);
+  addRow("Access Code", cfg.printerAccessCode.isEmpty() ? "Not set" : "Set");
+  addRow("MQTT", mqttConnected ? "Connected" : (mqttAuthFailed ? "Auth failed" : "Disconnected"));
+  addRow("MQTT last report", mqttLastMessageMs == 0 ? "-" : String((millis() - mqttLastMessageMs) / 1000) + " s ago");
   addRow("Time Zone", cfg.tzName);
   addRow("POSIX TZ", cfg.tzPosix);
-  addRow("WS Auth", wsAuthenticated ? "OK" : "No");
-  addRow("WS Subscribed", wsSubscribed ? "OK" : "No");
-  addRow("WS Connect Failed", wsConnectFailed ? "Yes" : "No");
-  addRow("First HA read", firstHaReadDone ? "OK" : "No");
   addRow("OTA", otaReady ? (otaActive ? "Updating " + String(otaProgress) + "%" : "Ready") : "Disabled");
   addRow("OTA Password", cfg.otaPass.isEmpty() ? "Not set" : "Set");
   addRow("Phase", data.phase);
@@ -1134,7 +943,7 @@ a{color:#00AE42;text-decoration:none;}
   addRow("Nozzle", isnan(data.nozzleTemp) ? "-" : String(data.nozzleTemp, 1));
   addRow("Bed", isnan(data.bedTemp) ? "-" : String(data.bedTemp, 1));
   addRow("Layer", (isnan(data.currentLayer) || isnan(data.totalLayers)) ? "-" : String((int)data.currentLayer) + " / " + String((int)data.totalLayers));
-  addRow("Weight", isnan(data.filamentWeight) ? "-" : String(data.filamentWeight, 2));
+  addRow("Print error", String(data.printError));
 
   page.replace("%ROWS%", rows);
 
@@ -1175,247 +984,6 @@ void handleWifiScan() {
   json += "]";
   WiFi.scanDelete();
 
-  server.send(200, "application/json", json);
-}
-
-bool entityLooksUseful(String entityId, String friendlyName) {
-  String text = entityId + " " + friendlyName;
-  text.toLowerCase();
-
-  bool configuredEntity = entityId == cfg.entityPhase ||
-                          entityId == cfg.entityStatus ||
-                          entityId == cfg.entityProgress ||
-                          entityId == cfg.entityFilament ||
-                          entityId == cfg.entityFinishTime ||
-                          entityId == cfg.entityNozzleTemp ||
-                          entityId == cfg.entityBedTemp ||
-                          entityId == cfg.entityCurrentLayer ||
-                          entityId == cfg.entityTotalLayers ||
-                          entityId == cfg.entityFilamentWeight;
-
-  return configuredEntity ||
-         entityId.startsWith("sensor.") ||
-         entityId.startsWith("binary_sensor.") ||
-         entityId.startsWith("select.") ||
-         entityId.startsWith("number.") ||
-         entityId.startsWith("text.") ||
-         entityId.startsWith("switch.") ||
-         text.indexOf("bambu") >= 0 ||
-         text.indexOf("ams") >= 0 ||
-         text.indexOf("print") >= 0 ||
-         text.indexOf("printer") >= 0 ||
-         text.indexOf("nozzle") >= 0 ||
-         text.indexOf("bed") >= 0 ||
-         text.indexOf("plate") >= 0 ||
-         text.indexOf("chamber") >= 0 ||
-         text.indexOf("temperature") >= 0 ||
-         text.indexOf("filament") >= 0 ||
-         text.indexOf("layer") >= 0 ||
-         text.indexOf("progress") >= 0 ||
-         text.indexOf("finish") >= 0 ||
-         text.indexOf("remaining") >= 0 ||
-         text.indexOf("weight") >= 0 ||
-         text.indexOf("phase") >= 0 ||
-         text.indexOf("status") >= 0;
-}
-
-void handleHaEntities() {
-  if (!requireWebAccess(true)) return;
-
-  String haUrl = cfg.haUrl;
-  String haToken = cfg.haToken;
-
-  haUrl.trim();
-  haToken.trim();
-
-  if (haUrl.isEmpty() || haToken.isEmpty()) {
-    server.send(400, "text/plain", "Missing HA URL or token");
-    return;
-  }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    server.send(409, "text/plain", "ESP is not connected to WiFi, so it cannot reach Home Assistant");
-    return;
-  }
-
-  HTTPClient http;
-
-  http.begin(buildRestStatesUrlFor(haUrl));
-  http.useHTTP10(true);
-  http.setReuse(false);
-  http.setTimeout(12000);
-  http.addHeader("Authorization", "Bearer " + haToken);
-  http.addHeader("Content-Type", "application/json");
-
-  int code = http.GET();
-
-  if (code != 200) {
-    Serial.print("HA entities error ");
-    Serial.println(code);
-    http.end();
-    server.send(502, "text/plain", "Home Assistant returned HTTP " + String(code));
-    return;
-  }
-
-  DynamicJsonDocument filter(384);
-  filter[0]["entity_id"] = true;
-  filter[0]["attributes"]["friendly_name"] = true;
-
-  DynamicJsonDocument doc(49152);
-  DeserializationError error = deserializeJson(
-    doc,
-    http.getStream(),
-    DeserializationOption::Filter(filter)
-  );
-
-  http.end();
-
-  if (error) {
-    Serial.print("HA entities JSON error: ");
-    Serial.println(error.c_str());
-    Serial.print("Free heap: ");
-    Serial.println(ESP.getFreeHeap());
-    server.send(500, "text/plain", "HA JSON parse failed: " + String(error.c_str()) + ". Try again; if it repeats, HA /api/states is probably too large for this ESP32-C3.");
-    return;
-  }
-
-  String json = "[";
-  int added = 0;
-
-  for (JsonObject entity : doc.as<JsonArray>()) {
-    String entityId = entity["entity_id"] | "";
-    String friendlyName = entity["attributes"]["friendly_name"] | "";
-
-    if (entityId.isEmpty()) continue;
-    if (!entityLooksUseful(entityId, friendlyName)) continue;
-
-    if (added > 0) json += ",";
-
-    json += "{\"entity_id\":\"";
-    json += jsonEscape(entityId);
-    json += "\",\"name\":\"";
-    json += jsonEscape(friendlyName);
-    json += "\"}";
-
-    added++;
-
-    if (added >= 160) break;
-  }
-
-  json += "]";
-  server.send(200, "application/json", json);
-}
-
-void handleHaEntitySearch() {
-  if (!requireWebAccess(true)) return;
-
-  String query = server.arg("q");
-  String haUrl = cfg.haUrl;
-  String haToken = cfg.haToken;
-
-  query.trim();
-  query.toLowerCase();
-  haUrl.trim();
-  haToken.trim();
-
-  if (query.length() < 2) {
-    server.send(200, "application/json", "[]");
-    return;
-  }
-
-  if (haUrl.isEmpty() || haToken.isEmpty()) {
-    server.send(400, "text/plain", "Missing HA URL or token");
-    return;
-  }
-
-  if (WiFi.status() != WL_CONNECTED) {
-    server.send(409, "text/plain", "ESP is not connected to WiFi, so it cannot reach Home Assistant");
-    return;
-  }
-
-  HTTPClient http;
-
-  http.begin(buildRestStatesUrlFor(haUrl));
-  http.useHTTP10(true);
-  http.setReuse(false);
-  http.setTimeout(12000);
-  http.addHeader("Authorization", "Bearer " + haToken);
-  http.addHeader("Content-Type", "application/json");
-
-  int code = http.GET();
-
-  if (code != 200) {
-    Serial.print("HA entity search error ");
-    Serial.println(code);
-    http.end();
-    server.send(502, "text/plain", "Home Assistant returned HTTP " + String(code));
-    return;
-  }
-
-  WiFiClient *stream = http.getStreamPtr();
-  String json = "[";
-  int added = 0;
-  bool inString = false;
-  bool escape = false;
-  bool nextStringIsEntityId = false;
-  String token = "";
-
-  while (http.connected() && added < 60) {
-    while (stream->available() && added < 60) {
-      char c = stream->read();
-
-      if (inString) {
-        token += c;
-
-        if (escape) {
-          escape = false;
-        } else if (c == '\\') {
-          escape = true;
-        } else if (c == '"') {
-          inString = false;
-          String content = token.substring(1, token.length() - 1);
-
-          if (nextStringIsEntityId) {
-            String lowerEntityId = content;
-            lowerEntityId.toLowerCase();
-
-            if (lowerEntityId.indexOf(query) >= 0) {
-              if (added > 0) json += ",";
-
-              json += "{\"entity_id\":\"";
-              json += jsonEscape(content);
-              json += "\",\"name\":\"\"}";
-
-              added++;
-            }
-            nextStringIsEntityId = false;
-          } else if (content == "entity_id") {
-            nextStringIsEntityId = true;
-          }
-
-          token = "";
-        }
-
-        if (token.length() > 180) {
-          token = "";
-          inString = false;
-          escape = false;
-        }
-      } else if (c == '"') {
-        inString = true;
-        escape = false;
-        token = "\"";
-      }
-    }
-
-    if (!stream->available()) {
-      delay(1);
-    }
-  }
-
-  http.end();
-
-  json += "]";
   server.send(200, "application/json", json);
 }
 
@@ -1504,7 +1072,7 @@ a{display:block;color:#00AE42;text-decoration:none;margin-top:18px;}
 <body>
 <div class="card">
 <h2>Factory Reset</h2>
-<p class="warn">This will erase WiFi, Home Assistant, OTA, time zone, and entity configuration.</p>
+<p class="warn">This will erase WiFi, printer, OTA, Web UI password, and time zone configuration.</p>
 <p>The device will restart and open the setup portal if it cannot connect to WiFi.</p>
 <form action="/factory-reset-confirm" method="POST">
 <input type="hidden" name="csrf" value="%CSRF%">
@@ -1537,16 +1105,28 @@ void handleSave() {
 
   String wifiSsid = server.arg("wifi_ssid");
   String wifiPass = server.arg("wifi_pass");
-  String haUrl = server.arg("ha_url");
-  String haToken = server.arg("ha_token");
+  String printerIp = server.arg("prn_ip");
+  String printerSerial = server.arg("prn_serial");
+  String printerCode = server.arg("prn_code");
   String otaPass = server.arg("ota_pass");
   String webPass = server.arg("web_pass");
 
-  haUrl.trim();
+  printerIp.trim();
+  printerSerial.trim();
   webPass.trim();
 
-  if (!haUrl.isEmpty() && !haUrl.startsWith("http://") && !haUrl.startsWith("https://")) {
-    server.send(400, "text/plain", "Home Assistant URL must start with http:// or https://");
+  if (!printerIp.isEmpty() && !isValidIpv4(printerIp)) {
+    server.send(400, "text/plain", "Printer IP must be a valid IPv4 address");
+    return;
+  }
+
+  if (printerSerial.length() > 32) {
+    server.send(400, "text/plain", "Printer serial is too long");
+    return;
+  }
+
+  if (printerCode.length() > 64) {
+    server.send(400, "text/plain", "Printer access code is too long");
     return;
   }
 
@@ -1557,8 +1137,9 @@ void handleSave() {
 
   cfg.wifiSsid = wifiSsid;
   if (!wifiPass.isEmpty()) cfg.wifiPass = wifiPass;
-  cfg.haUrl = haUrl;
-  if (!haToken.isEmpty()) cfg.haToken = haToken;
+  cfg.printerIp = printerIp;
+  cfg.printerSerial = printerSerial;
+  if (!printerCode.isEmpty()) cfg.printerAccessCode = printerCode;
 
   if (server.hasArg("ota_disable")) {
     cfg.otaPass = "";
@@ -1571,17 +1152,6 @@ void handleSave() {
   cfg.tzName = server.arg("tz_name");
   cfg.tzPosix = server.arg("tz_posix");
   normalizeTimeZoneConfig();
-
-  if (server.hasArg("ent_phase")) cfg.entityPhase = server.arg("ent_phase");
-  if (server.hasArg("ent_status")) cfg.entityStatus = server.arg("ent_status");
-  if (server.hasArg("ent_progress")) cfg.entityProgress = server.arg("ent_progress");
-  if (server.hasArg("ent_filament")) cfg.entityFilament = server.arg("ent_filament");
-  if (server.hasArg("ent_finish")) cfg.entityFinishTime = server.arg("ent_finish");
-  if (server.hasArg("ent_nozzle")) cfg.entityNozzleTemp = server.arg("ent_nozzle");
-  if (server.hasArg("ent_bed")) cfg.entityBedTemp = server.arg("ent_bed");
-  if (server.hasArg("ent_layer")) cfg.entityCurrentLayer = server.arg("ent_layer");
-  if (server.hasArg("ent_layers")) cfg.entityTotalLayers = server.arg("ent_layers");
-  if (server.hasArg("ent_weight")) cfg.entityFilamentWeight = server.arg("ent_weight");
 
   saveConfig();
 
@@ -1615,8 +1185,6 @@ void setupWebServer() {
   server.on("/save", HTTP_POST, handleSave);
   server.on("/diagnostics", handleDiagnostics);
   server.on("/wifi-scan", handleWifiScan);
-  server.on("/ha-entities", handleHaEntities);
-  server.on("/ha-entity-search", handleHaEntitySearch);
   server.on("/restart", HTTP_POST, handleRestart);
   server.on("/factory-reset", HTTP_GET, handleFactoryReset);
   server.on("/factory-reset-confirm", HTTP_POST, handleFactoryResetConfirm);
@@ -1692,410 +1260,543 @@ bool connectWifi() {
   return false;
 }
 
-/**********************************************************
- * HOME ASSISTANT URL HELPERS
- **********************************************************/
-String normalizedHaUrl() {
-  String url = cfg.haUrl;
-  url.trim();
-
-  if (url.endsWith("/")) {
-    url.remove(url.length() - 1);
-  }
-
-  return url;
-}
-
-String buildRestUrl(String entityId) {
-  String url = normalizedHaUrl();
-  url += "/api/states/";
-  url += entityId;
-  return url;
-}
-
-String buildRestStatesUrl() {
-  String url = normalizedHaUrl();
-  url += "/api/states";
-  return url;
-}
-
-String buildWsUrl() {
-  String url = normalizedHaUrl();
-
-  if (url.startsWith("https://")) {
-    url.replace("https://", "wss://");
-  } else if (url.startsWith("http://")) {
-    url.replace("http://", "ws://");
-  } else {
-    url = "ws://" + url;
-  }
-
-  url += "/api/websocket";
-  return url;
-}
 
 /**********************************************************
- * DATA CONVERSION HELPERS
- **********************************************************/
-float stateToFloat(String value) {
-  value.trim();
-  value.toLowerCase();
-
-  if (value == "" || value == "unknown" || value == "unavailable" || value == "none") {
-    return NAN;
-  }
-
-  char *endPtr = nullptr;
-  float parsed = strtof(value.c_str(), &endPtr);
-
-  if (endPtr == value.c_str()) {
-    return NAN;
-  }
-
-  while (*endPtr == ' ' || *endPtr == '\t') {
-    endPtr++;
-  }
-
-  if (*endPtr != '\0') {
-    return NAN;
-  }
-
-  return parsed;
-}
-
-bool isKnownEntity(String entityId) {
-  return entityId == cfg.entityPhase ||
-         entityId == cfg.entityStatus ||
-         entityId == cfg.entityProgress ||
-         entityId == cfg.entityFilament ||
-         entityId == cfg.entityFinishTime ||
-         entityId == cfg.entityNozzleTemp ||
-         entityId == cfg.entityBedTemp ||
-         entityId == cfg.entityCurrentLayer ||
-         entityId == cfg.entityTotalLayers ||
-         entityId == cfg.entityFilamentWeight;
-}
-
-/**********************************************************
- * PRINTER DATA UPDATE
+ * BAMBU LAB LOCAL MQTT
  *
- * Aktualizuje interní data podle entity_id.
+ * The printer stays in cloud mode (Bambu Handy keeps working).
+ * Local MQTT: TLS on port 8883, user "bblp", password = access code.
+ * Subscribe to device/<serial>/report; send pushall to
+ * device/<serial>/request to get the full report after connect.
  **********************************************************/
-void updatePrinterData(String entityId, String state) {
-  if (entityId == cfg.entityPhase) {
-    data.phase = state;
-  } else if (entityId == cfg.entityStatus) {
-    data.status = state;
-  } else if (entityId == cfg.entityProgress) {
-    data.progress = stateToFloat(state);
-  } else if (entityId == cfg.entityFilament) {
-    data.filament = state;
-  } else if (entityId == cfg.entityFinishTime) {
-    data.finishTime = state;
-  } else if (entityId == cfg.entityNozzleTemp) {
-    data.nozzleTemp = stateToFloat(state);
-  } else if (entityId == cfg.entityBedTemp) {
-    data.bedTemp = stateToFloat(state);
-  } else if (entityId == cfg.entityCurrentLayer) {
-    data.currentLayer = stateToFloat(state);
-  } else if (entityId == cfg.entityTotalLayers) {
-    data.totalLayers = stateToFloat(state);
-  } else if (entityId == cfg.entityFilamentWeight) {
-    data.filamentWeight = stateToFloat(state);
+const size_t MQTT_RX_BUF_SIZE = 8192;
+uint8_t mqttRxBuf[MQTT_RX_BUF_SIZE];
+size_t mqttRxLen = 0;
+size_t mqttDiscardBytes = 0;
+
+bool printerConfigured() {
+  return !cfg.printerIp.isEmpty() &&
+         !cfg.printerSerial.isEmpty() &&
+         !cfg.printerAccessCode.isEmpty();
+}
+
+int jsonToInt(JsonVariant value, int fallback = 0) {
+  if (value.isNull()) return fallback;
+  if (value.is<const char*>()) {
+    String text(value.as<const char*>());
+    text.trim();
+    if (text.isEmpty()) return fallback;
+    return text.toInt();
+  }
+  return value.as<int>();
+}
+
+// stg_cur -> stage name (same names as preparingText() uses).
+const char* stageNameFor(int stg) {
+  switch (stg) {
+    case -1: return "idle";
+    case 0: return "printing";
+    case 1: return "auto_bed_leveling";
+    case 2: return "heatbed_preheating";
+    case 3: return "sweeping_xy_mech_mode";
+    case 4: return "changing_filament";
+    case 5: return "m400_pause";
+    case 6: return "paused_filament_runout";
+    case 7: return "heating_hotend";
+    case 8: return "calibrating_extrusion";
+    case 9: return "scanning_bed_surface";
+    case 10: return "inspecting_first_layer";
+    case 11: return "identifying_build_plate_type";
+    case 12: return "calibrating_micro_lidar";
+    case 13: return "homing_toolhead";
+    case 14: return "cleaning_nozzle_tip";
+    case 15: return "checking_extruder_temperature";
+    case 16: return "paused_user";
+    case 17: return "paused_front_cover_falling";
+    case 18: return "calibrating_micro_lidar";
+    case 19: return "calibrating_extrusion_flow";
+    case 20: return "paused_nozzle_temperature_malfunction";
+    case 21: return "paused_heat_bed_temperature_malfunction";
+    case 22: return "filament_unloading";
+    case 23: return "paused_skipped_step";
+    case 24: return "filament_loading";
+    case 25: return "calibrating_motor_noise";
+    case 26: return "paused_ams_lost";
+    case 27: return "paused_low_fan_speed_heat_break";
+    case 28: return "paused_chamber_temperature_control_error";
+    case 29: return "cooling_chamber";
+    case 30: return "paused_user_gcode";
+    case 31: return "motor_noise_showoff";
+    case 32: return "paused_nozzle_filament_covered_detected";
+    case 33: return "paused_cutter_error";
+    case 34: return "paused_first_layer_error";
+    case 35: return "paused_nozzle_clog";
+    case 36: return "check_absolute_accuracy_before_calibration";
+    case 37: return "absolute_accuracy_calibration";
+    case 38: return "check_absolute_accuracy_after_calibration";
+    case 39: return "calibrate_nozzle_offset";
+    case 40: return "bed_level_high_temperature";
+    case 41: return "check_quick_release";
+    case 42: return "check_door_and_cover";
+    case 43: return "laser_calibration";
+    case 44: return "check_plaform";
+    case 45: return "check_birdeye_camera_position";
+    case 46: return "calibrate_birdeye_camera";
+    case 47: return "bed_level_phase_1";
+    case 48: return "bed_level_phase_2";
+    case 49: return "heating_chamber";
+    case 50: return "heated_bedcooling";
+    case 51: return "print_calibration_lines";
+    case 52: return "check_material";
+    case 53: return "calibrating_live_view_camera";
+    case 54: return "waiting_for_heatbed_temperature";
+    case 55: return "check_material_position";
+    case 56: return "calibrating_cutter_model_offset";
+    case 57: return "measuring_surface";
+    case 58: return "thermal_preconditioning";
+    case 59: return "homing_blade_holder";
+    case 60: return "calibrating_camera_offset";
+    case 61: return "calibrating_blade_holder_position";
+    case 62: return "hotend_pick_place_test";
+    case 63: return "waiting_chamber_temperature_equalize";
+    case 64: return "preparing_hotend";
+    case 65: return "calibrating_detection_nozzle_clumping";
+    case 66: return "purifying_chamber_air";
+    case 67: return "measuring_rotary_attachment";
+    case 68: return "moving_toolhead_above_purge_chute";
+    case 69: return "cooling_nozzle";
+    case 70: return "moving_toolhead_to_center_of_heatbed";
+    case 71: return "active_arc_fitting";
+    case 72: return "hotend_type_detection";
+    case 73: return "build_plate_alignment_detection";
+    case 74: return "heatbed_surface_foreign_object_detection";
+    case 75: return "heatbed_underside_foreign_object_detection";
+    case 76: return "pre_extrusion_before_printing";
+    case 77: return "preparing_ams";
+    case 82: return "heatbed_stabilizing";
+    case 255: return "idle";
+    default: return "";
   }
 }
 
-void serviceUiDuringRest() {
-  server.handleClient();
-
-  if (otaReady) {
-    ArduinoOTA.handle();
+void updateFinishTimeFromRemaining(int remainingMinutes) {
+  if (remainingMinutes <= 0) {
+    data.finishTime = "";
+    return;
   }
 
-  serviceDisplayDuringSetup();
+  time_t now = time(nullptr);
+  if (now < 100000) return;
+
+  time_t finish = now + (time_t)remainingMinutes * 60;
+  struct tm *t = localtime(&finish);
+  char buffer[8];
+  snprintf(buffer, sizeof(buffer), "%02d:%02d", t->tm_hour, t->tm_min);
+  data.finishTime = String(buffer);
 }
 
-/**********************************************************
- * HOME ASSISTANT REST API
- *
- * Používá se jen při startu nebo reconnectu WebSocketu,
- * aby zařízení nezůstalo viset na starém stavu.
- **********************************************************/
-bool readOneInitialState(String entityId) {
-  if (entityId.isEmpty()) return false;
-
-  HTTPClient http;
-
-  http.begin(buildRestUrl(entityId));
-  http.useHTTP10(true);
-  http.setReuse(false);
-  http.setConnectTimeout(initialStateRequestTimeout);
-  http.setTimeout(initialStateRequestTimeout);
-  http.addHeader("Authorization", "Bearer " + cfg.haToken);
-  http.addHeader("Content-Type", "application/json");
-
-  int code = http.GET();
-
-  if (code != 200) {
-    Serial.print("REST state error ");
-    Serial.print(code);
-    Serial.print(" for ");
-    Serial.println(entityId);
-    http.end();
-    return false;
+String extractFilament(JsonObject pr) {
+  int trayNow = 255;
+  JsonVariant trayNowValue = pr["ams"]["tray_now"];
+  if (!trayNowValue.isNull()) {
+    trayNow = jsonToInt(trayNowValue, 255);
   }
 
-  DynamicJsonDocument doc(2048);
-  DeserializationError error = deserializeJson(doc, http.getStream());
+  if (trayNow >= 0 && trayNow <= 253) {
+    JsonArray amsArray = pr["ams"]["ams"].as<JsonArray>();
+    for (JsonObject unit : amsArray) {
+      JsonArray trays = unit["tray"].as<JsonArray>();
+      for (JsonObject tray : trays) {
+        if (jsonToInt(tray["id"], -1) == trayNow) {
+          String type = String(tray["tray_type"] | "");
+          if (!type.isEmpty()) return type;
+        }
+      }
+    }
+  }
 
-  http.end();
+  String external = String(pr["vt_tray"]["tray_type"] | "");
+  return external;
+}
 
+void handleMqttReport(const uint8_t *payload, size_t payloadLen) {
+  if (payloadLen == 0) return;
+
+  DynamicJsonDocument filter(1024);
+  filter["print"]["gcode_state"] = true;
+  filter["print"]["stg_cur"] = true;
+  filter["print"]["mc_percent"] = true;
+  filter["print"]["mc_remaining_time"] = true;
+  filter["print"]["layer_num"] = true;
+  filter["print"]["total_layer_num"] = true;
+  filter["print"]["nozzle_temper"] = true;
+  filter["print"]["bed_temper"] = true;
+  filter["print"]["print_error"] = true;
+  filter["print"]["ams"] = true;
+  filter["print"]["vt_tray"] = true;
+
+  DynamicJsonDocument doc(4096);
+  DeserializationError error = deserializeJson(doc, payload, payloadLen, DeserializationOption::Filter(filter));
   if (error) {
-    Serial.print("REST state JSON error for ");
-    Serial.print(entityId);
-    Serial.print(": ");
+    Serial.print("MQTT JSON error: ");
     Serial.println(error.c_str());
+    return;
+  }
+
+  JsonObject pr = doc["print"];
+  if (pr.isNull()) return;
+
+  if (pr.containsKey("gcode_state")) {
+    String state = String(pr["gcode_state"] | "");
+    state.toLowerCase();
+    data.status = state;
+
+    if (state == "idle" || state == "offline") {
+      data.phase = state;
+    } else if (state == "finish") {
+      data.phase = "idle";
+    }
+  }
+
+  if (pr.containsKey("stg_cur") &&
+      data.status != "idle" &&
+      data.status != "offline" &&
+      data.status != "finish") {
+    int stg = jsonToInt(pr["stg_cur"], -1);
+    const char* name = stageNameFor(stg);
+    if (name != nullptr && name[0] != '\0') {
+      data.phase = name;
+    }
+  }
+
+  if (pr.containsKey("mc_percent")) {
+    data.progress = pr["mc_percent"].as<float>();
+  }
+  if (pr.containsKey("layer_num")) {
+    data.currentLayer = pr["layer_num"].as<float>();
+  }
+  if (pr.containsKey("total_layer_num")) {
+    data.totalLayers = pr["total_layer_num"].as<float>();
+  }
+  if (pr.containsKey("nozzle_temper")) {
+    data.nozzleTemp = pr["nozzle_temper"].as<float>();
+  }
+  if (pr.containsKey("bed_temper")) {
+    data.bedTemp = pr["bed_temper"].as<float>();
+  }
+  if (pr.containsKey("print_error")) {
+    data.printError = jsonToInt(pr["print_error"], 0);
+  }
+  if (pr.containsKey("mc_remaining_time")) {
+    updateFinishTimeFromRemaining(jsonToInt(pr["mc_remaining_time"], 0));
+  }
+  if (pr.containsKey("ams") || pr.containsKey("vt_tray")) {
+    data.filament = extractFilament(pr);
+  }
+
+  printerDataSeen = true;
+  uiDirty = true;
+}
+
+void mqttWriteByte(uint8_t value) {
+  mqttClient.write(&value, 1);
+}
+
+void mqttWriteString(const String &value) {
+  uint16_t len = (uint16_t)value.length();
+  mqttWriteByte((uint8_t)(len >> 8));
+  mqttWriteByte((uint8_t)(len & 0xFF));
+  for (size_t i = 0; i < value.length(); i++) {
+    mqttWriteByte((uint8_t)value[i]);
+  }
+}
+
+void mqttWriteRemainingLength(size_t length) {
+  do {
+    uint8_t byte = (uint8_t)(length % 128);
+    length /= 128;
+    if (length > 0) byte |= 0x80;
+    mqttWriteByte(byte);
+  } while (length > 0);
+}
+
+void mqttSendConnect() {
+  String clientId = mqttClientId;
+  size_t remaining = 10 + (2 + clientId.length()) + (2 + 4) + (2 + cfg.printerAccessCode.length());
+
+  mqttWriteByte(0x10);
+  mqttWriteRemainingLength(remaining);
+  mqttWriteString("MQTT");
+  mqttWriteByte(0x04); // MQTT 3.1.1
+  mqttWriteByte(0xC2); // username + password + clean session
+  mqttWriteByte(0x00);
+  mqttWriteByte(0x3C); // keepalive 60s
+  mqttWriteString(clientId);
+  mqttWriteString("bblp");
+  mqttWriteString(cfg.printerAccessCode);
+}
+
+void mqttSendSubscribe() {
+  String topic = "device/" + cfg.printerSerial + "/report";
+  size_t remaining = 2 + (2 + topic.length()) + 1;
+
+  mqttWriteByte(0x82);
+  mqttWriteRemainingLength(remaining);
+  mqttWriteByte(0x00);
+  mqttWriteByte(0x01);
+  mqttWriteString(topic);
+  mqttWriteByte(0x00);
+}
+
+void mqttSendPushall() {
+  String topic = "device/" + cfg.printerSerial + "/request";
+  const char* payload = "{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\"}}";
+  size_t payloadLen = strlen(payload);
+  size_t remaining = (2 + topic.length()) + payloadLen;
+
+  mqttWriteByte(0x30);
+  mqttWriteRemainingLength(remaining);
+  mqttWriteString(topic);
+  for (size_t i = 0; i < payloadLen; i++) {
+    mqttWriteByte((uint8_t)payload[i]);
+  }
+}
+
+void mqttSendPing() {
+  mqttWriteByte(0xC0);
+  mqttWriteByte(0x00);
+}
+
+void mqttDisconnect() {
+  if (mqttConnected || mqttClient.connected()) {
+    mqttClient.stop();
+  }
+  mqttConnected = false;
+  mqttSubscribed = false;
+  mqttRxLen = 0;
+  mqttDiscardBytes = 0;
+}
+
+bool mqttConnect() {
+  if (!printerConfigured() || WiFi.status() != WL_CONNECTED) return false;
+
+  mqttDisconnect();
+  Serial.print("MQTT connecting to ");
+  Serial.print(cfg.printerIp);
+  Serial.println(":8883");
+
+  mqttClient.setInsecure();
+  mqttClient.setHandshakeTimeout(4000);
+
+  if (!mqttClient.connect(cfg.printerIp.c_str(), 8883, 4000)) {
+    char errBuf[64];
+    int err = mqttClient.lastError(errBuf, sizeof(errBuf));
+    Serial.print("MQTT TLS connect failed");
+    if (err) {
+      Serial.print(" (");
+      Serial.print(err);
+      Serial.print(": ");
+      Serial.print(errBuf);
+      Serial.print(")");
+    }
+    Serial.print(", free heap ");
+    Serial.println(ESP.getFreeHeap());
     return false;
   }
 
-  String state = doc["state"] | "";
+  mqttSendConnect();
 
-  if (state.length() == 0) {
+  uint8_t connack[4] = {0, 0, 0, 0};
+  int got = 0;
+  int remainingLen = 0;
+  unsigned long start = millis();
+
+  while (millis() - start < 4000) {
+    while (mqttClient.available() > 0 && got < 4) {
+      connack[got++] = (uint8_t)mqttClient.read();
+      if (got == 2) {
+        remainingLen = connack[1] & 0x7F;
+      }
+      if (got >= 2 + remainingLen) break;
+    }
+    if (got >= 2 + remainingLen) break;
+    serviceDisplayDuringSetup(5);
+  }
+
+  if (got < 4 || connack[0] != 0x20) {
+    Serial.println("MQTT no CONNACK");
+    mqttDisconnect();
     return false;
   }
 
-  updatePrinterData(entityId, state);
+  uint8_t rc = connack[3];
+  if (rc != 0) {
+    Serial.print("MQTT CONNACK error: ");
+    Serial.println(rc);
+    mqttAuthFailed = (rc == 4 || rc == 5);
+    mqttDisconnect();
+    return false;
+  }
 
-  Serial.print("REST state: ");
-  Serial.print(entityId);
-  Serial.print(" = ");
-  Serial.println(state);
+  mqttSendSubscribe();
+  mqttSendPushall();
 
+  mqttConnected = true;
+  mqttAuthFailed = false;
+  mqttSubscribed = true;
+  mqttLastPingMs = millis();
+  mqttLastMessageMs = millis();
+  mqttRxLen = 0;
+  mqttDiscardBytes = 0;
+  Serial.println("MQTT connected");
+  uiDirty = true;
   return true;
 }
 
-void readInitialStates(bool showProgress = true) {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (cfg.haUrl.isEmpty() || cfg.haToken.isEmpty()) return;
+void mqttProcessBuffer() {
+  while (mqttRxLen >= 2) {
+    size_t value = 0;
+    size_t multiplier = 1;
+    size_t idx = 1;
+    bool complete = false;
 
-  Serial.println(showProgress ? "Reading initial HA states..." : "Refreshing HA states...");
-
-  int loaded = 0;
-  unsigned long start = millis();
-
-  const int totalEntities = 10;
-  String entities[totalEntities] = {
-    cfg.entityPhase,
-    cfg.entityStatus,
-    cfg.entityProgress,
-    cfg.entityFilament,
-    cfg.entityFinishTime,
-    cfg.entityNozzleTemp,
-    cfg.entityBedTemp,
-    cfg.entityCurrentLayer,
-    cfg.entityTotalLayers,
-    cfg.entityFilamentWeight
-  };
-
-  for (int i = 0; i < totalEntities; i++) {
-    if (millis() - start > initialStateTotalTimeout) {
-      Serial.println("Initial HA states timeout, continuing boot.");
-      if (showProgress) {
-        showBootMessage("HA", "REST timeout");
+    while (idx < mqttRxLen && idx <= 4) {
+      uint8_t encoded = mqttRxBuf[idx];
+      value += (size_t)(encoded & 0x7F) * multiplier;
+      idx++;
+      if ((encoded & 0x80) == 0) {
+        complete = true;
+        break;
       }
-      serviceUiDuringRest();
-      break;
+      multiplier *= 128;
     }
 
-    if (showProgress) {
-      showBootMessage("HA", "Reading " + String(i + 1) + "/" + String(totalEntities));
-    }
-    loaded += readOneInitialState(entities[i]) ? 1 : 0;
-    serviceUiDuringRest();
-  }
-
-  if (loaded > 0) {
-    firstHaReadDone = true;
-  }
-
-  uiDirty = true;
-
-  Serial.print("Initial states loaded: ");
-  Serial.println(loaded);
-}
-
-/**********************************************************
- * HOME ASSISTANT WEBSOCKET API
- *
- * Živé změny stavů z Home Assistantu.
- * Po připojení se přihlásí přes Long Lived Token
- * a odebírá state_changed eventy.
- **********************************************************/
-void subscribeStateChanged() {
-  int id = wsNextId++;
-  wsSubscribeId = id;
-  wsSubscribed = false;
-
-  String msg = "{\"id\":";
-  msg += String(id);
-  msg += ",\"type\":\"subscribe_events\",\"event_type\":\"state_changed\"}";
-
-  Serial.println("Subscribing to state_changed...");
-  wsClient.send(msg);
-}
-
-void handleWsStateChanged(String msg) {
-  DynamicJsonDocument doc(8192);
-
-  DeserializationError error = deserializeJson(doc, msg);
-
-  if (error) {
-    Serial.print("WS JSON error: ");
-    Serial.println(error.c_str());
-    return;
-  }
-
-  String type = doc["type"] | "";
-  if (type != "event") return;
-
-  String eventType = doc["event"]["event_type"] | "";
-  if (eventType != "state_changed") return;
-
-  String entityId = doc["event"]["data"]["entity_id"] | "";
-  String state = doc["event"]["data"]["new_state"]["state"] | "";
-
-  if (entityId == "" || state == "") return;
-
-  if (!isKnownEntity(entityId)) return;
-
-  updatePrinterData(entityId, state);
-  firstHaReadDone = true;
-  uiDirty = true;
-
-  Serial.print("WS update: ");
-  Serial.print(entityId);
-  Serial.print(" = ");
-  Serial.println(state);
-}
-
-void onWsMessage(WebsocketsMessage message) {
-  String msg = message.data();
-
-  if (msg.indexOf("\"type\":\"auth_required\"") >= 0) {
-    Serial.println("WS auth_required");
-
-    String auth = "{\"type\":\"auth\",\"access_token\":\"";
-    auth += cfg.haToken;
-    auth += "\"}";
-
-    wsClient.send(auth);
-    return;
-  }
-
-  if (msg.indexOf("\"type\":\"auth_ok\"") >= 0) {
-    Serial.println("WS AUTH OK");
-    wsAuthenticated = true;
-    haAuthInvalid = false;
-    subscribeStateChanged();
-    uiDirty = true;
-    return;
-  }
-
-  if (msg.indexOf("\"type\":\"auth_invalid\"") >= 0) {
-    Serial.println("WS AUTH INVALID");
-    wsAuthenticated = false;
-    wsSubscribed = false;
-    haAuthInvalid = true;
-    uiDirty = true;
-    return;
-  }
-
-  if (msg.indexOf("\"type\":\"result\"") >= 0) {
-    DynamicJsonDocument doc(1024);
-    DeserializationError error = deserializeJson(doc, msg);
-
-    if (error) {
-      Serial.print("WS result JSON error: ");
-      Serial.println(error.c_str());
+    if (!complete) {
+      if (idx >= 4) {
+        Serial.println("MQTT bad remaining length");
+        mqttDisconnect();
+      }
       return;
     }
 
-    int id = doc["id"] | 0;
-    bool success = doc["success"] | false;
+    size_t total = idx + value;
+    if (total > MQTT_RX_BUF_SIZE) {
+      size_t bufferedPayload = mqttRxLen - idx;
+      mqttDiscardBytes = value > bufferedPayload ? value - bufferedPayload : 0;
+      mqttRxLen = 0;
+      Serial.println("MQTT packet too large, skipped");
+      return;
+    }
 
-    if (id == wsSubscribeId) {
-      wsSubscribed = success;
+    if (mqttRxLen < total) return;
 
-      if (success) {
-        Serial.println("WS SUBSCRIBE OK");
-      } else {
-        Serial.println("WS SUBSCRIBE FAILED");
+    uint8_t packetType = mqttRxBuf[0] >> 4;
+    uint8_t flags = mqttRxBuf[0] & 0x0F;
+
+    if (packetType == 3 && value >= 2) {
+      size_t pos = idx;
+      uint16_t topicLen = ((uint16_t)mqttRxBuf[pos] << 8) | mqttRxBuf[pos + 1];
+      pos += 2;
+
+      if (pos + topicLen <= total) {
+        pos += topicLen;
+        uint8_t qos = (flags >> 1) & 0x03;
+        if (qos > 0 && pos + 2 <= total) {
+          pos += 2;
+        }
+        if (pos <= total) {
+          handleMqttReport(mqttRxBuf + pos, total - pos);
+        }
       }
+    }
 
+    mqttRxLen -= total;
+    memmove(mqttRxBuf, mqttRxBuf + total, mqttRxLen);
+  }
+}
+
+void serviceMqtt() {
+  if (!printerConfigured() || WiFi.status() != WL_CONNECTED) {
+    if (mqttConnected || mqttClient.connected()) {
+      mqttDisconnect();
       uiDirty = true;
     }
+    return;
+  }
 
-    if (!success && doc["error"]["message"].is<const char*>()) {
-      Serial.print("WS result error: ");
-      Serial.println(doc["error"]["message"].as<const char*>());
+  if (!mqttConnected) {
+    if (mqttAttemptCount > 0 && millis() - mqttLastAttemptMs < mqttRetryDelayMs) {
+      return;
     }
 
+    mqttLastAttemptMs = millis();
+    mqttAttemptCount++;
+
+    if (mqttConnect()) {
+      mqttRetryDelayMs = 2000;
+    } else {
+      if (mqttRetryDelayMs < 2000) {
+        mqttRetryDelayMs = 3000;
+      } else {
+        mqttRetryDelayMs *= 2;
+        if (mqttRetryDelayMs > 30000) mqttRetryDelayMs = 30000;
+      }
+      uiDirty = true;
+    }
     return;
   }
 
-  if (msg.indexOf("\"event_type\":\"state_changed\"") >= 0) {
-    handleWsStateChanged(msg);
+  if (!mqttClient.connected()) {
+    Serial.println("MQTT disconnected");
+    mqttDisconnect();
+    mqttAttemptCount = 0;
+    uiDirty = true;
     return;
   }
-}
 
-void onWsEvent(WebsocketsEvent event, String eventData) {
-  if (event == WebsocketsEvent::ConnectionOpened) {
-    Serial.println("WebSocket connected");
-    wsConnectFailed = false;
+  unsigned long now = millis();
+
+  if (now - mqttLastPingMs > 25000) {
+    mqttSendPing();
+    mqttLastPingMs = now;
+  }
+
+  if (now - mqttLastMessageMs > 90000) {
+    Serial.println("MQTT keepalive timeout");
+    mqttDisconnect();
+    mqttAttemptCount = 0;
     uiDirty = true;
+    return;
   }
 
-  if (event == WebsocketsEvent::ConnectionClosed) {
-    Serial.println("WebSocket disconnected");
-    wsAuthenticated = false;
-    wsSubscribed = false;
-    wsConnectFailed = true;
-    uiDirty = true;
+  while (mqttClient.available() > 0) {
+    if (mqttDiscardBytes > 0) {
+      uint8_t tmp[64];
+      int avail = mqttClient.available();
+      size_t want = (size_t)avail < sizeof(tmp) ? (size_t)avail : sizeof(tmp);
+      if (want > mqttDiscardBytes) want = mqttDiscardBytes;
+      int got = mqttClient.read(tmp, want);
+      if (got <= 0) break;
+      mqttDiscardBytes -= (size_t)got;
+      mqttLastMessageMs = now;
+      continue;
+    }
+
+    size_t space = MQTT_RX_BUF_SIZE - mqttRxLen;
+    if (space == 0) {
+      mqttRxLen = 0;
+      space = MQTT_RX_BUF_SIZE;
+    }
+
+    int avail = mqttClient.available();
+    size_t want = (size_t)avail < space ? (size_t)avail : space;
+    int got = mqttClient.read(mqttRxBuf + mqttRxLen, want);
+    if (got <= 0) break;
+
+    mqttRxLen += (size_t)got;
+    mqttLastMessageMs = now;
+    mqttProcessBuffer();
   }
-
-  if (event == WebsocketsEvent::GotPing) {
-    Serial.println("WS Ping");
-  }
-
-  if (event == WebsocketsEvent::GotPong) {
-    Serial.println("WS Pong");
-  }
-}
-
-bool connectWebSocket() {
-  if (cfg.haUrl.isEmpty() || cfg.haToken.isEmpty()) return false;
-  if (WiFi.status() != WL_CONNECTED) return false;
-
-  String url = buildWsUrl();
-
-  Serial.print("Connecting WebSocket: ");
-  Serial.println(url);
-
-  wsClient.onMessage(onWsMessage);
-  wsClient.onEvent(onWsEvent);
-
-  bool ok = wsClient.connect(url);
-
-  if (ok) {
-    Serial.println("WS connect OK");
-    wsConnectFailed = false;
-    return true;
-  }
-
-  Serial.println("WS connect failed");
-  wsConnectFailed = true;
-  return false;
 }
 
 /**********************************************************
@@ -2288,6 +1989,7 @@ String filamentText() {
 String preparingText() {
   if (isPrinting()) return "";
   if (isIdleOrOffline()) return "";
+  if (data.status == "failed") return "Print\nFailed";
 
   if (objectDetectionPhase()) {
     if (statusPaused()) return "Object\nDetected";
@@ -2367,10 +2069,6 @@ String preparingText() {
 /**********************************************************
  * SERVICE STATUS HELPERS
  **********************************************************/
-bool haConfigured() {
-  return !cfg.haUrl.isEmpty() && !cfg.haToken.isEmpty();
-}
-
 bool hasPrinterData() {
   return data.phase.length() > 0 ||
          data.status.length() > 0 ||
@@ -2393,9 +2091,10 @@ String serviceStatusTitle() {
   if (wpsActive) return "WPS Setup";
   if (portalMode) return "Connect to";
   if (WiFi.status() != WL_CONNECTED) return "WiFi Lost";
-  if (!haConfigured()) return "Setup HA";
-  if (haAuthInvalid) return "HA Auth";
-  if (!hasPrinterData() && wsConnectFailed) return "WS Reconnect";
+  if (!printerConfigured()) return "Setup Printer";
+  if (mqttAuthFailed) return "MQTT Auth";
+  if (!mqttConnected) return "MQTT Link";
+  if (!hasPrinterData()) return "Printer";
   return "";
 }
 
@@ -2404,9 +2103,10 @@ String serviceStatusDetail() {
   if (wpsActive) return "Press router\nWPS button";
   if (portalMode) return portalAccessText();
   if (WiFi.status() != WL_CONNECTED) return "Reconnecting";
-  if (!haConfigured()) return String("Open config\nWeb: ") + cfg.webPass;
-  if (haAuthInvalid) return "Check token";
-  if (!hasPrinterData() && wsConnectFailed) return "Retrying";
+  if (!printerConfigured()) return String("Open config\nWeb: ") + cfg.webPass;
+  if (mqttAuthFailed) return "Check code";
+  if (!mqttConnected) return "Reconnecting";
+  if (!hasPrinterData()) return "Waiting data";
   return "";
 }
 
@@ -2430,6 +2130,7 @@ String statusText() {
   if (finishDisplayActive()) return "Finish";
   if (statusPaused() && !objectDetection()) return "Paused";
   if (isOfflineState()) return "Offline";
+  if (data.status == "failed") return "Failed";
   if (data.phase == "idle" || data.phase == "Idle") return "Ready";
   if (isPrinting()) return "Printing";
   return "Preparing";
@@ -2441,7 +2142,7 @@ String statusText() {
  * Po dokončení zobrazí krátce obrazovku Finish.
  **********************************************************/
 void updateFinishLogic() {
-  if (!firstHaReadDone) return;
+  if (!printerDataSeen) return;
 
   bool printingNow = isPrinting();
   bool finishNow = isFinishRaw();
@@ -2727,7 +2428,7 @@ void updateUi() {
     if (otaActive) {
       arcValue = otaProgress;
       arcColor = lv_color_hex(0x00AE42);
-    } else if (serviceTitle == "WS Reconnect" || serviceTitle == "WPS Setup") {
+    } else if (serviceTitle == "MQTT Link" || serviceTitle == "Printer" || serviceTitle == "WPS Setup") {
       int s = nowSec % 20;
       arcValue = s <= 10 ? s * 10 : (20 - s) * 10;
       arcColor = lv_color_hex(0x0A84FF);
@@ -2826,9 +2527,6 @@ void updateUi() {
     } else if (screen < 6 && !isnan(data.currentLayer) && !isnan(data.totalLayers)) {
       String layer = String((int)data.currentLayer) + " / " + String((int)data.totalLayers);
       lv_label_set_text(detail_label, layer.c_str());
-    } else if (!isnan(data.filamentWeight)) {
-      String weight = String(data.filamentWeight, 0) + " g";
-      lv_label_set_text(detail_label, weight.c_str());
     } else {
       lv_label_set_text(detail_label, "");
     }
@@ -2959,6 +2657,7 @@ void setup() {
   loadConfig();
 
   csrfToken = randomHex(16);
+  mqttClientId = "circle-a1-" + randomHex(4);
   WiFi.onEvent(onWifiWpsEvent);
   Serial.print("Web UI login: ");
   Serial.print(webAuthUser);
@@ -2990,13 +2689,10 @@ void setup() {
     showBootMessage("OTA", "Starting");
     setupOta();
 
-    if (haConfigured()) {
-      showBootMessage("HA", "Reading data");
-      readInitialStates();
-      showBootMessage("HA", "WebSocket");
-      connectWebSocket();
+    if (printerConfigured()) {
+      showBootMessage("Printer", "Connecting");
     } else {
-      showBootMessage("Setup HA", "Open config");
+      showBootMessage("Setup", "Open config");
     }
   }
 
@@ -3007,14 +2703,8 @@ void setup() {
 /**********************************************************
  * MAIN LOOP
  *
- * Důležité:
- * wsClient.poll() se volá vždy, pokud je WiFi připojená.
- * Tím se WebSocket nepřestane obsluhovat.
- *
- * Pokud WebSocket spadne:
- * - znovu se připojí
- * - načte aktuální stav přes REST
- * - vynutí refresh displeje
+ * serviceMqtt() keeps the local MQTT connection to the printer alive
+ * and reconnects with backoff when it drops.
  **********************************************************/
 void loop() {
   serviceWps();
@@ -3025,6 +2715,10 @@ void loop() {
   lastTick = now;
 
   server.handleClient();
+
+  if (!otaActive) {
+    serviceMqtt();
+  }
 
   if (WiFi.status() == WL_CONNECTED) {
     if (otaReady) {
@@ -3043,19 +2737,6 @@ void loop() {
       return;
     }
 
-    wsClient.poll();
-    if (!wsClient.available() && millis() - lastWsReconnectAttempt > wsReconnectInterval) {
-      lastWsReconnectAttempt = millis();
-
-      wsAuthenticated = false;
-      wsSubscribed = false;
-
-      if (connectWebSocket()) {
-        readInitialStates(false);
-      }
-
-      uiDirty = true;
-    }
   }
 
   if (uiDirty || millis() - lastUiUpdate > uiUpdateInterval) {
