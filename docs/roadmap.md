@@ -80,10 +80,13 @@ the external spool).
   (button `Connect using WPS (PBC)`) or serial command `wps`; display shows
   `WPS Setup` / `WPS Connected` / `WPS Failed`; SSID/password are saved to NVS
   and the device restarts (`0.12.1`).
-- [ ] **Start WPS from the device itself (screen/button).** Show a WPS prompt
-  on the setup display and allow starting WPS without web/serial (e.g. long
-  press of the BOOT button on GPIO9; verify board wiring). *Includes roadmap
-  item "WPS activation on screen".*
+- [x] **WPS activation on screen (no input hardware).** On first setup / after
+  factory reset the device starts a 2-minute WPS window by itself, showing
+  `WPS Setup`, a countdown and `Press router WPS button`; it falls back to the
+  AP portal on timeout. Done in `0.12.2`.
+- [ ] **Interactive WPS trigger (needs input hardware).** Touch controller or a
+  GPIO button (e.g. BOOT/GPIO9) to start WPS manually, e.g. to switch to
+  another network. Not possible with the current 7-wire GC9A01 setup.
 - [ ] **Exit portal mode when WiFi comes back.** If the station reconnects after
   `startPortal()`, `portalMode` stays `true`: the AP is never stopped and
   `setupTime()` / `setupOta()` / the printer connection never start. Add a

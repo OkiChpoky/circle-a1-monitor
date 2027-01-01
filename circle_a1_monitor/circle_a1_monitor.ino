@@ -22,8 +22,8 @@ using namespace websockets;
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.12.1"
-#define FW_DISPLAY_VERSION "0.12.1"
+#define FW_VERSION "0.12.2"
+#define FW_DISPLAY_VERSION "0.12.2"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -393,7 +393,7 @@ bool startWps() {
   return true;
 }
 
-void serviceWps() {
+void serviceWps(bool restartOnFailure = true) {
   if (!wpsActive) return;
 
   if (wpsSucceeded) {
@@ -430,9 +430,11 @@ void serviceWps() {
 
     Serial.println("WPS failed or timed out");
 
-    showBootMessage("WPS", "Failed");
-    delay(800);
-    ESP.restart();
+    if (restartOnFailure) {
+      showBootMessage("WPS", "Failed");
+      delay(800);
+      ESP.restart();
+    }
   }
 }
 
@@ -2417,7 +2419,11 @@ bool serviceStatusActive() {
  **********************************************************/
 String statusText() {
   String serviceTitle = serviceStatusTitle();
-  if (wpsActive) return "WPS";
+  if (wpsActive) {
+    unsigned long elapsed = millis() - wpsStartedMs;
+    unsigned long secs = elapsed < wpsTimeoutMs ? (wpsTimeoutMs - elapsed + 999) / 1000 : 0;
+    return String("WPS ") + String(secs) + "s";
+  }
   if (portalMode) return "Setup";
   if (serviceTitle.length() > 0) return otaActive ? "OTA Update" : "Service";
 
@@ -2962,6 +2968,17 @@ void setup() {
   bool wifiOk = connectWifi();
 
   if (!wifiOk) {
+    if (cfg.wifiSsid.isEmpty()) {
+      Serial.println("No WiFi configured, starting automatic WPS PBC...");
+      if (startWps()) {
+        while (wpsActive) {
+          serviceWps(false);
+          updateUi();
+          serviceDisplayDuringSetup(20);
+        }
+      }
+    }
+
     startPortal();
     updateUi();
     serviceDisplayDuringSetup(5);

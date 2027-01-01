@@ -83,11 +83,11 @@ See [Building](docs/build.md) for the reproducible `arduino-cli` toolchain setup
 
 ### WPS setup (alternative)
 
-If your router supports WPS Push Button Configuration (2.4 GHz), the WiFi credentials can be obtained without typing them:
+If your router supports WPS Push Button Configuration (2.4 GHz), the WiFi credentials can be obtained without typing them.
 
-1. Open the device configuration page (setup portal or the main page) and click **Connect using WPS (PBC)**. Alternatively, send `wps` over the serial console (`115200` baud).
-2. Press the WPS button on your router within 2 minutes.
-3. The display shows `WPS Setup` while waiting. On success the device saves the SSID and password, shows `WPS Connected` and restarts automatically. On timeout or failure it shows `WPS Failed` and restarts back into the setup portal.
+**Automatic WPS on first start:** when no WiFi is configured (first boot or after factory reset), the device automatically starts a 2-minute WPS window and shows `WPS Setup` with a countdown (`WPS 120s`, `WPS Setup`, `Press router WPS button`) on the display. There is no input on the display, so nothing needs to be pressed on the device — just press the WPS button on your router within 2 minutes. On success the device saves the SSID and password, shows `WPS Connected` and restarts. If the window expires, the setup access point starts as usual.
+
+**Manual WPS:** from the configuration page (setup portal or main page) click **Connect using WPS (PBC)**, or send `wps` over the serial console (`115200` baud). Then press the WPS button on your router within 2 minutes. On failure or timeout the device restarts back into the setup portal (or reconnects to the previous network).
 
 Note: the setup access point is shut down while WPS is running. Routers with WPS disabled are not supported by this method.
 
