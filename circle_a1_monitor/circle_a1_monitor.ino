@@ -13,14 +13,17 @@
 #include <time.h>
 #include <stdlib.h>
 #include <esp_system.h>
+#include "esp_wps.h"
+#include "esp_wifi.h"
+#include "esp_idf_version.h"
 
 using namespace websockets;
 
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.12.0"
-#define FW_DISPLAY_VERSION "0.12.0"
+#define FW_VERSION "0.12.1"
+#define FW_DISPLAY_VERSION "0.12.1"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -137,6 +140,12 @@ int wsNextId = 1;
 int wsSubscribeId = 0;
 int otaProgress = 0;
 String csrfToken = "";
+
+bool wpsActive = false;
+volatile bool wpsSucceeded = false;
+volatile bool wpsFailed = false;
+unsigned long wpsStartedMs = 0;
+const unsigned long wpsTimeoutMs = 120000UL;
 
 /**********************************************************
  * WEB UI AUTH / CSRF HELPERS
@@ -316,6 +325,146 @@ void saveConfig() {
 }
 
 /**********************************************************
+ * WPS PAIRING (PBC)
+ **********************************************************/
+void onWifiWpsEvent(WiFiEvent_t event, arduino_event_info_t info) {
+  (void)info;
+
+  switch (event) {
+    case ARDUINO_EVENT_WPS_ER_SUCCESS:
+      wpsSucceeded = true;
+      break;
+    case ARDUINO_EVENT_WPS_ER_FAILED:
+    case ARDUINO_EVENT_WPS_ER_TIMEOUT:
+    case ARDUINO_EVENT_WPS_ER_PBC_OVERLAP:
+      wpsFailed = true;
+      break;
+    default:
+      break;
+  }
+}
+
+bool startWps() {
+  if (wpsActive) return true;
+
+  Serial.println("Starting WPS PBC...");
+
+  if (portalMode) {
+    WiFi.softAPdisconnect(true);
+    portalMode = false;
+  } else {
+    WiFi.disconnect(false, false);
+  }
+
+  WiFi.mode(WIFI_STA);
+
+  wpsSucceeded = false;
+  wpsFailed = false;
+  wpsStartedMs = millis();
+
+  esp_wps_config_t config;
+  memset(&config, 0, sizeof(config));
+  config.wps_type = WPS_TYPE_PBC;
+  snprintf(config.factory_info.manufacturer, sizeof(config.factory_info.manufacturer), "ESPRESSIF");
+  snprintf(config.factory_info.model_number, sizeof(config.factory_info.model_number), "%s", "ESP32-C3");
+  snprintf(config.factory_info.model_name, sizeof(config.factory_info.model_name), "ESPRESSIF IOT");
+  snprintf(config.factory_info.device_name, sizeof(config.factory_info.device_name), "ESP DEVICE");
+  snprintf(config.pin, sizeof(config.pin), "00000000");
+
+  esp_err_t err = esp_wifi_wps_enable(&config);
+  if (err != ESP_OK) {
+    Serial.printf("WPS enable failed: 0x%x (%s)\n", err, esp_err_to_name(err));
+    return false;
+  }
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+  err = esp_wifi_wps_start();
+#else
+  err = esp_wifi_wps_start(0);
+#endif
+  if (err != ESP_OK) {
+    Serial.printf("WPS start failed: 0x%x (%s)\n", err, esp_err_to_name(err));
+    esp_wifi_wps_disable();
+    return false;
+  }
+
+  wpsActive = true;
+  uiDirty = true;
+  return true;
+}
+
+void serviceWps() {
+  if (!wpsActive) return;
+
+  if (wpsSucceeded) {
+    esp_wifi_wps_disable();
+
+    wifi_config_t conf;
+    memset(&conf, 0, sizeof(conf));
+    if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK && conf.sta.ssid[0] != 0) {
+      cfg.wifiSsid = String((char *)conf.sta.ssid);
+      cfg.wifiPass = String((char *)conf.sta.password);
+      saveConfig();
+
+      wpsActive = false;
+      uiDirty = true;
+
+      Serial.print("WPS success, SSID: ");
+      Serial.println(cfg.wifiSsid);
+
+      showBootMessage("WPS", "Connected");
+      delay(800);
+      ESP.restart();
+      return;
+    }
+
+    wpsFailed = true;
+  }
+
+  if (wpsFailed || millis() - wpsStartedMs > wpsTimeoutMs) {
+    esp_wifi_wps_disable();
+    wpsActive = false;
+    wpsSucceeded = false;
+    wpsFailed = false;
+    uiDirty = true;
+
+    Serial.println("WPS failed or timed out");
+
+    showBootMessage("WPS", "Failed");
+    delay(800);
+    ESP.restart();
+  }
+}
+
+void handleSerialCommands() {
+  static String command;
+
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+
+    if (c == '\n') {
+      command.trim();
+      command.toLowerCase();
+
+      if (command == "wps") {
+        if (!startWps()) {
+          Serial.println("WPS could not be started");
+        }
+      } else if (command == "help") {
+        Serial.println("Serial commands: wps, help");
+      } else if (command.length() > 0) {
+        Serial.println("Unknown command. Try: help");
+      }
+
+      command = "";
+    } else if (command.length() < 32) {
+      command += c;
+    }
+  }
+}
+
+/**********************************************************
  * WEB CONFIGURATION PAGE
  *
  * Hlavní konfigurační stránka zařízení.
@@ -489,6 +638,8 @@ label{display:block;margin-top:10px;}
 <div id="wifi_suggestions" class="suggestions"></div>
 <button class="secondary" type="button" onclick="scanWifi()">Scan WiFi</button>
 <div id="wifi_status" class="status"></div>
+<button class="secondary" type="button" onclick="startWps()">Connect using WPS (PBC)</button>
+<p class="small">Click, then press the WPS button on your router within 2 minutes (2.4 GHz). The access point will shut down and progress is shown on the device display.</p>
 
 <label>WiFi Password</label>
 <input id="wifi_pass" name="wifi_pass" type="password" value="" placeholder="Leave blank to keep current">
@@ -645,6 +796,22 @@ function setupTimeZoneAutocomplete(){
 
   input.addEventListener('focus',renderTimeZoneSuggestions);
   input.addEventListener('input',renderTimeZoneSuggestions);
+}
+
+async function startWps(){
+  if(!confirm('Start WPS pairing? Press the WPS button on your router right after.')) return;
+  const status=document.getElementById('wifi_status');
+  status.textContent='Starting WPS...';
+  try{
+    const res=await fetch('/wps',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'csrf='+encodeURIComponent(CSRF)});
+    if(!res.ok){
+      status.textContent='WPS failed: '+await res.text();
+      return;
+    }
+    status.textContent='WPS started. Press the WPS button on your router within 2 minutes.';
+  }catch(e){
+    status.textContent='WPS started (connection closed). Press the WPS button on your router.';
+  }
 }
 
 async function scanWifi(){
@@ -1428,6 +1595,19 @@ void handleSave() {
 /**********************************************************
  * WEB SERVER SETUP
  **********************************************************/
+void handleWpsStart() {
+  if (!requireWebAccess(true)) return;
+
+  server.send(200, "application/json", "{\"status\":\"starting\"}");
+  delay(300);
+
+  if (!startWps()) {
+    Serial.println("WPS start failed");
+  }
+
+  uiDirty = true;
+}
+
 void setupWebServer() {
   server.on("/", handleRoot);
   server.on("/save", HTTP_POST, handleSave);
@@ -1438,6 +1618,7 @@ void setupWebServer() {
   server.on("/restart", HTTP_POST, handleRestart);
   server.on("/factory-reset", HTTP_GET, handleFactoryReset);
   server.on("/factory-reset-confirm", HTTP_POST, handleFactoryResetConfirm);
+  server.on("/wps", HTTP_POST, handleWpsStart);
   server.begin();
 
   Serial.println("Web server started");
@@ -2207,6 +2388,7 @@ String portalAccessText() {
 
 String serviceStatusTitle() {
   if (otaActive) return "OTA Update";
+  if (wpsActive) return "WPS Setup";
   if (portalMode) return "Connect to";
   if (WiFi.status() != WL_CONNECTED) return "WiFi Lost";
   if (!haConfigured()) return "Setup HA";
@@ -2217,6 +2399,7 @@ String serviceStatusTitle() {
 
 String serviceStatusDetail() {
   if (otaActive) return String(otaProgress) + "%";
+  if (wpsActive) return "Press router\nWPS button";
   if (portalMode) return portalAccessText();
   if (WiFi.status() != WL_CONNECTED) return "Reconnecting";
   if (!haConfigured()) return String("Open config\nWeb: ") + cfg.webPass;
@@ -2234,6 +2417,7 @@ bool serviceStatusActive() {
  **********************************************************/
 String statusText() {
   String serviceTitle = serviceStatusTitle();
+  if (wpsActive) return "WPS";
   if (portalMode) return "Setup";
   if (serviceTitle.length() > 0) return otaActive ? "OTA Update" : "Service";
 
@@ -2537,7 +2721,7 @@ void updateUi() {
     if (otaActive) {
       arcValue = otaProgress;
       arcColor = lv_color_hex(0x00AE42);
-    } else if (serviceTitle == "WS Reconnect") {
+    } else if (serviceTitle == "WS Reconnect" || serviceTitle == "WPS Setup") {
       int s = nowSec % 20;
       arcValue = s <= 10 ? s * 10 : (20 - s) * 10;
       arcColor = lv_color_hex(0x0A84FF);
@@ -2769,6 +2953,7 @@ void setup() {
   loadConfig();
 
   csrfToken = randomHex(16);
+  WiFi.onEvent(onWifiWpsEvent);
   Serial.print("Web UI login: ");
   Serial.print(webAuthUser);
   Serial.print(" / ");
@@ -2815,6 +3000,9 @@ void setup() {
  * - vynutí refresh displeje
  **********************************************************/
 void loop() {
+  serviceWps();
+  handleSerialCommands();
+
   uint32_t now = millis();
   lv_tick_inc(now - lastTick);
   lastTick = now;

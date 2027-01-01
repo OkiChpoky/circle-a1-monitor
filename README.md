@@ -81,6 +81,16 @@ See [Building](docs/build.md) for the reproducible `arduino-cli` toolchain setup
 7. Reconnect to your normal WiFi network, find the device IP address in your router or network device list, then open the configuration page again.
 8. Select Home Assistant printer entities using the autocomplete fields.
 
+### WPS setup (alternative)
+
+If your router supports WPS Push Button Configuration (2.4 GHz), the WiFi credentials can be obtained without typing them:
+
+1. Open the device configuration page (setup portal or the main page) and click **Connect using WPS (PBC)**. Alternatively, send `wps` over the serial console (`115200` baud).
+2. Press the WPS button on your router within 2 minutes.
+3. The display shows `WPS Setup` while waiting. On success the device saves the SSID and password, shows `WPS Connected` and restarts automatically. On timeout or failure it shows `WPS Failed` and restarts back into the setup portal.
+
+Note: the setup access point is shut down while WPS is running. Routers with WPS disabled are not supported by this method.
+
 ## Home Assistant
 
 The firmware expects printer data to be available as Home Assistant entities. The exact entity names depend on your Bambu Lab integration and language settings.
