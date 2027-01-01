@@ -20,8 +20,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.13.1"
-#define FW_DISPLAY_VERSION "0.13.1"
+#define FW_VERSION "0.13.2"
+#define FW_DISPLAY_VERSION "0.13.2"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -624,10 +624,10 @@ label{display:block;margin-top:10px;}
 <button class="secondary" type="button" onclick="togglePassword('wifi_pass',this)">Show password</button>
 
 <label>Printer IP</label>
-<input name="prn_ip" value="%PRN_IP%" placeholder="192.168.1.97">
+<input name="prn_ip" value="%PRN_IP%" placeholder="192.168.1.50">
 
 <label>Printer Serial</label>
-<input name="prn_serial" value="%PRN_SERIAL%" placeholder="03900D680636449">
+<input name="prn_serial" value="%PRN_SERIAL%" placeholder="0123456789ABCDE">
 
 <label>Printer Access Code</label>
 <input id="prn_code" name="prn_code" type="password" value="" placeholder="Leave blank to keep current">
