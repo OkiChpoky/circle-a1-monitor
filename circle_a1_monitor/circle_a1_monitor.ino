@@ -20,8 +20,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.13.0"
-#define FW_DISPLAY_VERSION "0.13.0"
+#define FW_VERSION "0.13.1"
+#define FW_DISPLAY_VERSION "0.13.1"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -1273,6 +1273,9 @@ const size_t MQTT_RX_BUF_SIZE = 8192;
 uint8_t mqttRxBuf[MQTT_RX_BUF_SIZE];
 size_t mqttRxLen = 0;
 size_t mqttDiscardBytes = 0;
+const size_t MQTT_TX_BUF_SIZE = 512;
+uint8_t mqttTxBuf[MQTT_TX_BUF_SIZE];
+size_t mqttTxLen = 0;
 
 bool printerConfigured() {
   return !cfg.printerIp.isEmpty() &&
@@ -1498,73 +1501,108 @@ void handleMqttReport(const uint8_t *payload, size_t payloadLen) {
   uiDirty = true;
 }
 
-void mqttWriteByte(uint8_t value) {
-  mqttClient.write(&value, 1);
+void mqttTxReset() {
+  mqttTxLen = 0;
 }
 
-void mqttWriteString(const String &value) {
-  uint16_t len = (uint16_t)value.length();
-  mqttWriteByte((uint8_t)(len >> 8));
-  mqttWriteByte((uint8_t)(len & 0xFF));
-  for (size_t i = 0; i < value.length(); i++) {
-    mqttWriteByte((uint8_t)value[i]);
+void mqttTxByte(uint8_t value) {
+  if (mqttTxLen < MQTT_TX_BUF_SIZE) {
+    mqttTxBuf[mqttTxLen++] = value;
   }
 }
 
-void mqttWriteRemainingLength(size_t length) {
+void mqttTxString(const String &value) {
+  uint16_t len = (uint16_t)value.length();
+  mqttTxByte((uint8_t)(len >> 8));
+  mqttTxByte((uint8_t)(len & 0xFF));
+  for (size_t i = 0; i < value.length(); i++) {
+    mqttTxByte((uint8_t)value[i]);
+  }
+}
+
+void mqttTxRemainingLength(size_t length) {
   do {
     uint8_t byte = (uint8_t)(length % 128);
     length /= 128;
     if (length > 0) byte |= 0x80;
-    mqttWriteByte(byte);
+    mqttTxByte(byte);
   } while (length > 0);
 }
 
-void mqttSendConnect() {
+bool mqttTxFlush() {
+  if (mqttTxLen == 0) return true;
+
+  size_t offset = 0;
+  while (offset < mqttTxLen) {
+    size_t sent = mqttClient.write(mqttTxBuf + offset, mqttTxLen - offset);
+    if (sent == 0) break;
+    offset += sent;
+  }
+
+  bool ok = (offset == mqttTxLen);
+  if (!ok) {
+    Serial.print("MQTT write failed: ");
+    Serial.print(offset);
+    Serial.print("/");
+    Serial.println(mqttTxLen);
+  }
+  mqttTxLen = 0;
+  return ok;
+}
+
+bool mqttSendConnect() {
   String clientId = mqttClientId;
   size_t remaining = 10 + (2 + clientId.length()) + (2 + 4) + (2 + cfg.printerAccessCode.length());
 
-  mqttWriteByte(0x10);
-  mqttWriteRemainingLength(remaining);
-  mqttWriteString("MQTT");
-  mqttWriteByte(0x04); // MQTT 3.1.1
-  mqttWriteByte(0xC2); // username + password + clean session
-  mqttWriteByte(0x00);
-  mqttWriteByte(0x3C); // keepalive 60s
-  mqttWriteString(clientId);
-  mqttWriteString("bblp");
-  mqttWriteString(cfg.printerAccessCode);
+  mqttTxReset();
+  mqttTxByte(0x10);
+  mqttTxRemainingLength(remaining);
+  mqttTxString("MQTT");
+  mqttTxByte(0x04); // MQTT 3.1.1
+  mqttTxByte(0xC2); // username + password + clean session
+  mqttTxByte(0x00);
+  mqttTxByte(0x3C); // keepalive 60s
+  mqttTxString(clientId);
+  mqttTxString("bblp");
+  mqttTxString(cfg.printerAccessCode);
+  return mqttTxFlush();
 }
 
-void mqttSendSubscribe() {
+bool mqttSendSubscribe() {
   String topic = "device/" + cfg.printerSerial + "/report";
   size_t remaining = 2 + (2 + topic.length()) + 1;
 
-  mqttWriteByte(0x82);
-  mqttWriteRemainingLength(remaining);
-  mqttWriteByte(0x00);
-  mqttWriteByte(0x01);
-  mqttWriteString(topic);
-  mqttWriteByte(0x00);
+  mqttTxReset();
+  mqttTxByte(0x82);
+  mqttTxRemainingLength(remaining);
+  mqttTxByte(0x00);
+  mqttTxByte(0x01);
+  mqttTxString(topic);
+  mqttTxByte(0x00);
+  return mqttTxFlush();
 }
 
-void mqttSendPushall() {
+bool mqttSendPushall() {
   String topic = "device/" + cfg.printerSerial + "/request";
   const char* payload = "{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\"}}";
   size_t payloadLen = strlen(payload);
   size_t remaining = (2 + topic.length()) + payloadLen;
 
-  mqttWriteByte(0x30);
-  mqttWriteRemainingLength(remaining);
-  mqttWriteString(topic);
+  mqttTxReset();
+  mqttTxByte(0x30);
+  mqttTxRemainingLength(remaining);
+  mqttTxString(topic);
   for (size_t i = 0; i < payloadLen; i++) {
-    mqttWriteByte((uint8_t)payload[i]);
+    mqttTxByte((uint8_t)payload[i]);
   }
+  return mqttTxFlush();
 }
 
-void mqttSendPing() {
-  mqttWriteByte(0xC0);
-  mqttWriteByte(0x00);
+bool mqttSendPing() {
+  mqttTxReset();
+  mqttTxByte(0xC0);
+  mqttTxByte(0x00);
+  return mqttTxFlush();
 }
 
 void mqttDisconnect() {
@@ -1604,14 +1642,18 @@ bool mqttConnect() {
     return false;
   }
 
-  mqttSendConnect();
+  if (!mqttSendConnect()) {
+    Serial.println("MQTT CONNECT write failed");
+    mqttDisconnect();
+    return false;
+  }
 
   uint8_t connack[4] = {0, 0, 0, 0};
   int got = 0;
   int remainingLen = 0;
   unsigned long start = millis();
 
-  while (millis() - start < 4000) {
+  while (millis() - start < 6000) {
     while (mqttClient.available() > 0 && got < 4) {
       connack[got++] = (uint8_t)mqttClient.read();
       if (got == 2) {
@@ -1624,7 +1666,24 @@ bool mqttConnect() {
   }
 
   if (got < 4 || connack[0] != 0x20) {
-    Serial.println("MQTT no CONNACK");
+    Serial.print("MQTT no CONNACK, got ");
+    Serial.print(got);
+    Serial.print(" bytes:");
+    for (int i = 0; i < got; i++) {
+      Serial.print(" ");
+      if (connack[i] < 16) Serial.print("0");
+      Serial.print(connack[i], HEX);
+    }
+    Serial.print(", connected=");
+    Serial.print(mqttClient.connected());
+    char errBuf[64];
+    int err = mqttClient.lastError(errBuf, sizeof(errBuf));
+    Serial.print(", err=");
+    Serial.print(err);
+    Serial.print(" ");
+    Serial.print(errBuf);
+    Serial.print(", heap=");
+    Serial.println(ESP.getFreeHeap());
     mqttDisconnect();
     return false;
   }
@@ -1638,8 +1697,11 @@ bool mqttConnect() {
     return false;
   }
 
-  mqttSendSubscribe();
-  mqttSendPushall();
+  if (!mqttSendSubscribe() || !mqttSendPushall()) {
+    Serial.println("MQTT subscribe/pushall write failed");
+    mqttDisconnect();
+    return false;
+  }
 
   mqttConnected = true;
   mqttAuthFailed = false;

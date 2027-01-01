@@ -81,6 +81,6 @@ flashed at offset `0` or published under `web-installer/firmware/` (see
   entry from the `3.3.13` `toolsDependencies` in the cached
   `~/.arduino15/package_esp32_index.json`, and the libraries can be cloned
   from the repositories above. Building does not need those Arduino indexes.
-- Reference build (`0.13.0`, ESP32 core 3.3.13, direct Bambu MQTT/TLS):
-  1,744,621 bytes flash (55% of the `huge_app` partition), 148,532 bytes static
-  RAM (45%), ~179 KB left for heap.
+- Reference build (`0.13.1`, ESP32 core 3.3.13, direct Bambu MQTT/TLS):
+  1,745,407 bytes flash (55% of the `huge_app` partition), 149,052 bytes static
+  RAM (45%), ~178 KB left for heap.
