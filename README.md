@@ -110,6 +110,8 @@ Displayed data: gcode state, stage (`stg_cur`), progress, remaining time → fin
 
 This repository contains an ESP Web Tools installer scaffold in `web-installer/`. Release binaries are added to `web-installer/firmware/` together with `web-installer/manifest.json` when a firmware release is built. Build the merged image with `tools/build.sh` (see [Building](docs/build.md)).
 
+Updating an existing device: use `tools/flash.sh` (application-only flash at `0x10000`, keeps WiFi/Web/printer/OTA settings) or OTA. Flashing the full merged image at `0x0` erases the NVS partition, so all settings are lost and the device shows the automatic WPS window on the next boot.
+
 See [Web Flasher Setup](docs/web-flasher.md) for the release workflow.
 
 ## Security Notes

@@ -70,6 +70,29 @@ Artifacts are written to `build/` (ignored by git). `arduino-cli` also produces
 flashed at offset `0` or published under `web-installer/firmware/` (see
 [Web Flasher Setup](web-flasher.md)).
 
+## Flashing
+
+`tools/flash.sh` wraps `esptool` and picks the right image:
+
+```sh
+tools/flash.sh /dev/ttyACM0          # application update, keeps settings
+tools/flash.sh --full /dev/ttyACM0   # clean install, erases settings
+```
+
+- **Application update (default):** writes `build/circle_a1_monitor.ino.bin` to
+  the `app0` partition at `0x10000`. Bootloader, partition table and the NVS
+  partition (`0x9000–0xE000`: WiFi, Web UI password, printer settings, OTA
+  settings) are untouched. OTA upload also preserves settings.
+- **Full flash (`--full`):** writes the 4 MB merged image at `0x0`. `esptool`
+  erases the whole written range, including the NVS partition, so all settings
+  are lost and the device starts with the automatic WPS window on next boot.
+  Use it for a first install or when the partition layout changed (for example
+  via ESP Web Tools, which also erases on install).
+
+Partition layout (`huge_app`): `nvs` at `0x9000` (20 KB), `otadata` at `0xE000`
+(8 KB), `app0` at `0x10000` (3 MB), `spiffs` at `0x310000`, `coredump` at
+`0x3F0000`.
+
 ## Notes
 
 - Board options match the upstream `0.11.16` binary: `CDCOnBoot=cdc`,
