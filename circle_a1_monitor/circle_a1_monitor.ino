@@ -12,14 +12,15 @@
 #include <lvgl.h>
 #include <time.h>
 #include <stdlib.h>
+#include <esp_system.h>
 
 using namespace websockets;
 
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.11.16"
-#define FW_DISPLAY_VERSION "0.11.16"
+#define FW_VERSION "0.12.0"
+#define FW_DISPLAY_VERSION "0.12.0"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -58,6 +59,7 @@ struct Config {
   String haUrl;
   String haToken;
   String otaPass;
+  String webPass;
   String tzName;
   String tzPosix;
 
@@ -134,6 +136,44 @@ bool otaActive = false;
 int wsNextId = 1;
 int wsSubscribeId = 0;
 int otaProgress = 0;
+String csrfToken = "";
+
+/**********************************************************
+ * WEB UI AUTH / CSRF HELPERS
+ **********************************************************/
+const char* webAuthUser = "admin";
+
+String randomHex(size_t bytes) {
+  static const char hex[] = "0123456789abcdef";
+  String out;
+  out.reserve(bytes * 2);
+
+  for (size_t i = 0; i < bytes; i++) {
+    uint8_t value = (uint8_t)(esp_random() & 0xFF);
+    out += hex[value >> 4];
+    out += hex[value & 0x0F];
+  }
+
+  return out;
+}
+
+bool csrfValid() {
+  return !csrfToken.isEmpty() && server.hasArg("csrf") && server.arg("csrf") == csrfToken;
+}
+
+bool requireWebAccess(bool requireCsrf) {
+  if (!server.authenticate(webAuthUser, cfg.webPass.c_str())) {
+    server.requestAuthentication();
+    return false;
+  }
+
+  if (requireCsrf && !csrfValid()) {
+    server.send(403, "text/plain", "Invalid CSRF token. Reload the page and try again.");
+    return false;
+  }
+
+  return true;
+}
 
 /**********************************************************
  * FINISH / PROGRESS STATE
@@ -217,6 +257,7 @@ void loadConfig() {
   cfg.haUrl = prefs.getString("ha_url", "");
   cfg.haToken = prefs.getString("ha_token", "");
   cfg.otaPass = prefs.getString("ota_pass", "");
+  cfg.webPass = prefs.getString("web_pass", "");
   cfg.tzName = prefs.getString("tz_name", defaultTzName);
   cfg.tzPosix = prefs.getString("tz_posix", defaultTzPosix);
 
@@ -234,6 +275,13 @@ void loadConfig() {
   prefs.end();
 
   normalizeTimeZoneConfig();
+
+  if (cfg.webPass.length() < 8) {
+    cfg.webPass = randomHex(6);
+    prefs.begin("cbm", false);
+    prefs.putString("web_pass", cfg.webPass);
+    prefs.end();
+  }
 }
 
 /**********************************************************
@@ -249,6 +297,7 @@ void saveConfig() {
   prefs.putString("ha_url", cfg.haUrl);
   prefs.putString("ha_token", cfg.haToken);
   prefs.putString("ota_pass", cfg.otaPass);
+  prefs.putString("web_pass", cfg.webPass);
   prefs.putString("tz_name", cfg.tzName);
   prefs.putString("tz_posix", cfg.tzPosix);
 
@@ -424,6 +473,7 @@ label{display:block;margin-top:10px;}
 .suggestion:hover{background:#3a3a3c;}
 .suggestion small{display:block;color:#aaa;margin-top:3px;}
 .links{margin-top:18px;display:flex;gap:14px;flex-wrap:wrap;}
+.linklike{width:auto;padding:0;margin:0;background:none;border:none;color:#00AE42;font:inherit;font-weight:400;cursor:pointer;}
 </style>
 </head>
 <body>
@@ -432,6 +482,7 @@ label{display:block;margin-top:10px;}
 <p class="small">Firmware: %FW_DISPLAY_VERSION%</p>
 
 <form action="/save" method="POST">
+<input type="hidden" name="csrf" value="%CSRF%">
 
 <label>WiFi SSID</label>
 <input id="wifi_ssid" name="wifi_ssid" value="%WIFI_SSID%">
@@ -440,19 +491,26 @@ label{display:block;margin-top:10px;}
 <div id="wifi_status" class="status"></div>
 
 <label>WiFi Password</label>
-<input id="wifi_pass" name="wifi_pass" type="password" value="%WIFI_PASS%">
+<input id="wifi_pass" name="wifi_pass" type="password" value="" placeholder="Leave blank to keep current">
 <button class="secondary" type="button" onclick="togglePassword('wifi_pass',this)">Show password</button>
 
 <label>Home Assistant URL</label>
 <input name="ha_url" value="%HA_URL%">
 
 <label>Long Lived Token</label>
-<input id="ha_token" name="ha_token" type="password" value="%HA_TOKEN%">
+<input id="ha_token" name="ha_token" type="password" value="" placeholder="Leave blank to keep current">
 <button class="secondary" type="button" onclick="togglePassword('ha_token',this)">Show token</button>
 
 <label>OTA Password</label>
-<input id="ota_pass" name="ota_pass" type="password" value="%OTA_PASS%">
+<input id="ota_pass" name="ota_pass" type="password" value="" placeholder="Leave blank to keep current">
 <button class="secondary" type="button" onclick="togglePassword('ota_pass',this)">Show password</button>
+<p class="small">OTA status: %OTA_STATUS%</p>
+<label style="display:flex;align-items:center;gap:8px;margin-top:6px;"><input type="checkbox" name="ota_disable" value="1" style="width:auto;margin:0"> Disable OTA updates</label>
+
+<label>Web UI Password</label>
+<input id="web_pass" name="web_pass" type="password" value="" placeholder="New password (leave blank to keep current)">
+<button class="secondary" type="button" onclick="togglePassword('web_pass',this)">Show password</button>
+<p class="small">User name: <b>admin</b>. Minimum 8 characters. Shown on the device display during setup.</p>
 
 <label>Time Zone</label>
 <input id="tz_name" name="tz_name" value="%TZ_NAME%" autocomplete="off">
@@ -469,13 +527,17 @@ label{display:block;margin-top:10px;}
 
 <div class="links">
 <a href="/diagnostics">Diagnostics</a>
-<a href="/restart">Restart device</a>
+<form action="/restart" method="POST" style="display:inline">
+<input type="hidden" name="csrf" value="%CSRF%">
+<button type="submit" class="linklike">Restart device</button>
+</form>
 <a class="danger" href="/factory-reset">Factory reset</a>
 </div>
 
 </div>
 
 <script>
+const CSRF='%CSRF%';
 function togglePassword(id,button){
   const input=document.getElementById(id);
   if(input.type==='password'){
@@ -590,7 +652,7 @@ async function scanWifi(){
   status.textContent='Scanning...';
   renderWifiSuggestions([]);
   try{
-    const res=await fetch('/wifi-scan');
+    const res=await fetch('/wifi-scan?csrf='+encodeURIComponent(CSRF));
     const networks=await res.json();
     renderWifiSuggestions(networks);
     status.textContent=networks.length+' networks found';
@@ -749,8 +811,6 @@ function renderEntitySuggestions(entities){
 
 async function searchHaEntities(q){
   const status=document.getElementById('ha_status');
-  const haUrl=document.querySelector('[name=ha_url]').value;
-  const haToken=document.querySelector('[name=ha_token]').value;
 
   if(q.length<2){
     renderEntitySuggestions([]);
@@ -760,7 +820,7 @@ async function searchHaEntities(q){
   status.textContent='Searching "'+q+'"...';
 
   try{
-    const params=new URLSearchParams({q:q,ha_url:haUrl,ha_token:haToken});
+    const params=new URLSearchParams({q:q,csrf:CSRF});
     const res=await fetch('/ha-entity-search?'+params.toString());
     if(!res.ok){
       const msg=await res.text();
@@ -810,14 +870,14 @@ window.addEventListener('load',setupEntityAutocomplete);
   page.replace("%ENTITY_SECTION%", entitySection);
   page.replace("%ENTITY_SCRIPT%", entityScript);
 
+  page.replace("%CSRF%", csrfToken);
+  page.replace("%OTA_STATUS%", cfg.otaPass.isEmpty() ? "disabled (no password set)" : "enabled (password set)");
+
   page.replace("%FW_VERSION%", FW_VERSION);
   page.replace("%FW_DISPLAY_VERSION%", FW_DISPLAY_VERSION);
 
   page.replace("%WIFI_SSID%", htmlEscape(cfg.wifiSsid));
-  page.replace("%WIFI_PASS%", htmlEscape(cfg.wifiPass));
   page.replace("%HA_URL%", htmlEscape(cfg.haUrl));
-  page.replace("%HA_TOKEN%", htmlEscape(cfg.haToken));
-  page.replace("%OTA_PASS%", htmlEscape(cfg.otaPass));
   page.replace("%TZ_NAME%", htmlEscape(cfg.tzName));
   page.replace("%TZ_POSIX%", htmlEscape(cfg.tzPosix));
 
@@ -916,14 +976,18 @@ a{color:#00AE42;text-decoration:none;}
  * WEB SERVER HANDLERS
  **********************************************************/
 void handleRoot() {
+  if (!requireWebAccess(false)) return;
   server.send(200, "text/html", htmlPage());
 }
 
 void handleDiagnostics() {
+  if (!requireWebAccess(false)) return;
   server.send(200, "text/html", diagnosticsPage());
 }
 
 void handleWifiScan() {
+  if (!requireWebAccess(true)) return;
+
   int count = WiFi.scanNetworks(false, true);
   String json = "[";
 
@@ -987,8 +1051,10 @@ bool entityLooksUseful(String entityId, String friendlyName) {
 }
 
 void handleHaEntities() {
-  String haUrl = server.hasArg("ha_url") ? server.arg("ha_url") : cfg.haUrl;
-  String haToken = server.hasArg("ha_token") ? server.arg("ha_token") : cfg.haToken;
+  if (!requireWebAccess(true)) return;
+
+  String haUrl = cfg.haUrl;
+  String haToken = cfg.haToken;
 
   haUrl.trim();
   haToken.trim();
@@ -1072,9 +1138,11 @@ void handleHaEntities() {
 }
 
 void handleHaEntitySearch() {
+  if (!requireWebAccess(true)) return;
+
   String query = server.arg("q");
-  String haUrl = server.hasArg("ha_url") ? server.arg("ha_url") : cfg.haUrl;
-  String haToken = server.hasArg("ha_token") ? server.arg("ha_token") : cfg.haToken;
+  String haUrl = cfg.haUrl;
+  String haToken = cfg.haToken;
 
   query.trim();
   query.toLowerCase();
@@ -1235,6 +1303,8 @@ setTimeout(tryOpenConfig,3000);
 }
 
 void handleRestart() {
+  if (!requireWebAccess(true)) return;
+
   server.send(200, "text/html", restartReturnPage(
     "Restarting...",
     "Restarting device...",
@@ -1245,6 +1315,8 @@ void handleRestart() {
 }
 
 void handleFactoryReset() {
+  if (!requireWebAccess(false)) return;
+
   String page = R"rawliteral(
 <!DOCTYPE html>
 <html>
@@ -1266,6 +1338,7 @@ a{display:block;color:#00AE42;text-decoration:none;margin-top:18px;}
 <p class="warn">This will erase WiFi, Home Assistant, OTA, time zone, and entity configuration.</p>
 <p>The device will restart and open the setup portal if it cannot connect to WiFi.</p>
 <form action="/factory-reset-confirm" method="POST">
+<input type="hidden" name="csrf" value="%CSRF%">
 <button type="submit">Confirm Factory Reset</button>
 </form>
 <a href="/">Cancel and go back</a>
@@ -1274,10 +1347,13 @@ a{display:block;color:#00AE42;text-decoration:none;margin-top:18px;}
 </html>
 )rawliteral";
 
+  page.replace("%CSRF%", csrfToken);
   server.send(200, "text/html", page);
 }
 
 void handleFactoryResetConfirm() {
+  if (!requireWebAccess(true)) return;
+
   prefs.begin("cbm", false);
   prefs.clear();
   prefs.end();
@@ -1288,11 +1364,41 @@ void handleFactoryResetConfirm() {
 }
 
 void handleSave() {
-  cfg.wifiSsid = server.arg("wifi_ssid");
-  cfg.wifiPass = server.arg("wifi_pass");
-  cfg.haUrl = server.arg("ha_url");
-  cfg.haToken = server.arg("ha_token");
-  cfg.otaPass = server.arg("ota_pass");
+  if (!requireWebAccess(true)) return;
+
+  String wifiSsid = server.arg("wifi_ssid");
+  String wifiPass = server.arg("wifi_pass");
+  String haUrl = server.arg("ha_url");
+  String haToken = server.arg("ha_token");
+  String otaPass = server.arg("ota_pass");
+  String webPass = server.arg("web_pass");
+
+  haUrl.trim();
+  webPass.trim();
+
+  if (!haUrl.isEmpty() && !haUrl.startsWith("http://") && !haUrl.startsWith("https://")) {
+    server.send(400, "text/plain", "Home Assistant URL must start with http:// or https://");
+    return;
+  }
+
+  if (!webPass.isEmpty() && webPass.length() < 8) {
+    server.send(400, "text/plain", "Web UI password must be at least 8 characters");
+    return;
+  }
+
+  cfg.wifiSsid = wifiSsid;
+  if (!wifiPass.isEmpty()) cfg.wifiPass = wifiPass;
+  cfg.haUrl = haUrl;
+  if (!haToken.isEmpty()) cfg.haToken = haToken;
+
+  if (server.hasArg("ota_disable")) {
+    cfg.otaPass = "";
+  } else if (!otaPass.isEmpty()) {
+    cfg.otaPass = otaPass;
+  }
+
+  if (!webPass.isEmpty()) cfg.webPass = webPass;
+
   cfg.tzName = server.arg("tz_name");
   cfg.tzPosix = server.arg("tz_posix");
   normalizeTimeZoneConfig();
@@ -1329,7 +1435,7 @@ void setupWebServer() {
   server.on("/wifi-scan", handleWifiScan);
   server.on("/ha-entities", handleHaEntities);
   server.on("/ha-entity-search", handleHaEntitySearch);
-  server.on("/restart", handleRestart);
+  server.on("/restart", HTTP_POST, handleRestart);
   server.on("/factory-reset", HTTP_GET, handleFactoryReset);
   server.on("/factory-reset-confirm", HTTP_POST, handleFactoryResetConfirm);
   server.begin();
@@ -2094,6 +2200,8 @@ String portalAccessText() {
   text += apPass;
   text += "\nIP: ";
   text += WiFi.softAPIP().toString();
+  text += "\nWEB: ";
+  text += cfg.webPass;
   return text;
 }
 
@@ -2111,7 +2219,7 @@ String serviceStatusDetail() {
   if (otaActive) return String(otaProgress) + "%";
   if (portalMode) return portalAccessText();
   if (WiFi.status() != WL_CONNECTED) return "Reconnecting";
-  if (!haConfigured()) return "Open config";
+  if (!haConfigured()) return String("Open config\nWeb: ") + cfg.webPass;
   if (haAuthInvalid) return "Check token";
   if (!hasPrinterData() && wsConnectFailed) return "Retrying";
   return "";
@@ -2578,11 +2686,13 @@ void setupTime() {
 void setupOta() {
   if (portalMode || WiFi.status() != WL_CONNECTED) return;
 
-  ArduinoOTA.setHostname("circle-a1-monitor");
-
-  if (!cfg.otaPass.isEmpty()) {
-    ArduinoOTA.setPassword(cfg.otaPass.c_str());
+  if (cfg.otaPass.isEmpty()) {
+    Serial.println("OTA disabled: no OTA password configured");
+    return;
   }
+
+  ArduinoOTA.setHostname("circle-a1-monitor");
+  ArduinoOTA.setPassword(cfg.otaPass.c_str());
 
   ArduinoOTA.onStart([]() {
     otaActive = true;
@@ -2657,6 +2767,12 @@ void setup() {
   setupDisplay();
   showBootMessage("Starting", "Loading config");
   loadConfig();
+
+  csrfToken = randomHex(16);
+  Serial.print("Web UI login: ");
+  Serial.print(webAuthUser);
+  Serial.print(" / ");
+  Serial.println(cfg.webPass);
 
   bool wifiOk = connectWifi();
 

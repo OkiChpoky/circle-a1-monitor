@@ -6,32 +6,41 @@ that revision and may drift as the sketch evolves.
 
 ## P0 — Security
 
-- [ ] **Require authentication for the web UI.** Right now every route (including
+All P0 items below were implemented in `0.12.0`.
+
+- [x] **Require authentication for the web UI.** Right now every route (including
   `/save`, `/restart`, `/factory-reset-confirm`, `/ha-entities`,
   `/ha-entity-search`) is reachable by any client on the network
-  (`setupWebServer()`, line 1325).
-- [ ] **Stop returning secrets in the configuration page.** `/` writes
+  (`setupWebServer()`, line 1325). *Done: HTTP Basic auth for all routes, user
+  `admin`, generated Web UI password stored in NVS and shown during setup.*
+- [x] **Stop returning secrets in the configuration page.** `/` writes
   `wifi_pass`, `ha_token` and `ota_pass` back into input values in plain text
   (lines 816–822). Show a masked placeholder instead and treat an empty field
-  as "keep the current value".
-- [ ] **Do not start OTA without a password.** `setupOta()` only calls
+  as "keep the current value". *Done: password fields are empty by default;
+  blank keeps the stored value.*
+- [x] **Do not start OTA without a password.** `setupOta()` only calls
   `ArduinoOTA.setPassword()` when `ota_pass` is non-empty, but always calls
   `ArduinoOTA.begin()` (lines 2578–2619). Either refuse to enable OTA until a
-  password is set, or generate one.
-- [ ] **Remove `ha_url` / `ha_token` query parameters from HA proxy endpoints.**
+  password is set, or generate one. *Done: OTA is disabled unless a password is
+  set.*
+- [x] **Remove `ha_url` / `ha_token` query parameters from HA proxy endpoints.**
   `/ha-entities` and `/ha-entity-search` fall back to the *stored* token when
   `ha_token` is omitted and send it to the caller-supplied `ha_url`
   (lines 990–1012, 1076–1106). This leaks the HA token and turns the device
-  into an SSRF proxy for the local network.
-- [ ] **Protect state-changing routes from cross-site requests.** `/restart`
+  into an SSRF proxy for the local network. *Done: endpoints use stored config
+  only.*
+- [x] **Protect state-changing routes from cross-site requests.** `/restart`
   is a GET with a side effect; `/save` and `/factory-reset-confirm` accept any
   POST without a CSRF token (lines 1237–1320). Once auth exists, also require
-  POST for destructive actions and validate `ha_url` (scheme/host).
-- [ ] **Document TLS expectations.** The firmware talks to HA over plain
+  POST for destructive actions and validate `ha_url` (scheme/host). *Done:
+  per-boot CSRF token for all state-changing routes, `/restart` is POST,
+  `ha_url` must use http:// or https://.*
+- [x] **Document TLS expectations.** The firmware talks to HA over plain
   `http://`/`ws://`; `WebsocketsClient` has no TLS client configured, so
   `https://`/`wss://` HA setups likely do not work as-is. Decide on HTTPS with
   certificate validation (and note the memory cost), or state clearly that
-  only plain HTTP is supported.
+  only plain HTTP is supported. *Done: README states that only plain HTTP/WS is
+  supported for now.*
 
 ## P1 — Reliability and resource usage
 

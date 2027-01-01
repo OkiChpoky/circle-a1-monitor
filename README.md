@@ -72,11 +72,12 @@ You also need the ESP32 board support package installed in Arduino IDE.
    - SSID: `A1-MON`
    - Password: `circlea1mon`
    - IP address: `192.168.4.1`
-3. Open `http://192.168.4.1` in a browser.
-4. Enter WiFi, Home Assistant URL, and a long-lived access token.
-5. Save and let the device restart.
-6. Reconnect to your normal WiFi network, find the device IP address in your router or network device list, then open the configuration page again.
-7. Select Home Assistant printer entities using the autocomplete fields.
+3. Note the web interface credentials shown on the device display: user `admin` and the generated Web password (line `WEB: ...`). The same credentials are printed to the serial console on boot (`Web UI login: admin / ...`).
+4. Open `http://192.168.4.1` in a browser and log in with those credentials.
+5. Enter WiFi, Home Assistant URL, and a long-lived access token. Password fields are empty by default: leave them blank to keep the stored value, or enter a new value to replace it. Set an OTA password if you want OTA updates enabled.
+6. Save and let the device restart. If you changed the Web UI password, log in again with the new one.
+7. Reconnect to your normal WiFi network, find the device IP address in your router or network device list, then open the configuration page again.
+8. Select Home Assistant printer entities using the autocomplete fields.
 
 ## Home Assistant
 
@@ -103,11 +104,14 @@ See [Web Flasher Setup](docs/web-flasher.md) for the release workflow.
 
 ## Security Notes
 
-- The Home Assistant long-lived token is stored on the device.
-- Do not expose the device configuration page to the public internet.
+- The web configuration page requires HTTP Basic authentication: user `admin` and a Web UI password. The password is generated on first boot, shown on the device display during setup and printed to the serial console; it can be changed in the configuration page.
+- All web traffic is plain HTTP. Basic auth credentials, the HA token and the WiFi password are not encrypted over the network, so use the device only on a trusted LAN and never expose it to the public internet.
+- Stored WiFi password, HA token and OTA password are never sent back to the browser. Leaving a field blank keeps the current value.
+- OTA updates are disabled until an OTA password is set; without it the OTA service is not started. Use "Disable OTA updates" to clear the password.
+- The Home Assistant long-lived token is stored on the device in NVS (plaintext).
 - Use a private, trusted WiFi network.
-- Change the OTA password after setup if you enable OTA updates.
-- Factory reset clears WiFi, Home Assistant, OTA, timezone, and entity settings.
+- Home Assistant communication uses plain `http://` / `ws://` in this version; `https://` / `wss://` are not supported yet.
+- Factory reset clears WiFi, Home Assistant, OTA, Web UI password, timezone, and entity settings; a new Web UI password is generated on the next boot.
 
 ## Credits
 
