@@ -65,6 +65,8 @@ Install these libraries in Arduino IDE:
 
 You also need the ESP32 board support package installed in Arduino IDE.
 
+See [Building](docs/build.md) for the reproducible `arduino-cli` toolchain setup and `tools/build.sh`.
+
 ## First Setup
 
 1. Flash the firmware to the ESP32-C3.
@@ -98,7 +100,7 @@ Common entity types include:
 
 ## Firmware Releases
 
-This repository contains an ESP Web Tools installer scaffold in `web-installer/`. Release binaries are added to `web-installer/firmware/` together with `web-installer/manifest.json` when a firmware release is built.
+This repository contains an ESP Web Tools installer scaffold in `web-installer/`. Release binaries are added to `web-installer/firmware/` together with `web-installer/manifest.json` when a firmware release is built. Build the merged image with `tools/build.sh` (see [Building](docs/build.md)).
 
 See [Web Flasher Setup](docs/web-flasher.md) for the release workflow.
 

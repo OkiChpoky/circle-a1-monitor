@@ -90,11 +90,13 @@ All P0 items below were implemented in `0.12.0`.
 - [ ] **Clean up dead code:** `/ha-entities` is not used by the web UI, and the
   `%FW_VERSION%` placeholder in `htmlPage()` has no matching token in the
   markup (line 813).
-- [ ] **Pin the build.** Document exact library versions (LVGL 9 API, ArduinoJson
-  6/7, Adafruit GC9A01A, ArduinoWebsockets) and the known-good board options
+- [x] **Pin the build.** Document exact library versions (LVGL 9 API, ArduinoJson
+  6.21.5, Adafruit GC9A01A, ArduinoWebsockets) and the known-good board options
   (`esp32:esp32:esp32c3`, `CDCOnBoot=cdc`, `FlashMode=qio`, `FlashFreq=80`,
   `FlashSize=4M`, `PartitionScheme=huge_app`). Consider `platformio.ini` or an
-  `arduino-cli` script plus a CI build.
+  `arduino-cli` script plus a CI build. *Done: `docs/build.md` pins core and
+  library versions, `tools/build.sh` builds the sketch with `arduino-cli` and
+  `lv_conf.h` is part of the repository; a CI build is still open.*
 
 ## P3 — Exploration
 
