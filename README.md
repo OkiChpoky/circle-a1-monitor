@@ -107,6 +107,10 @@ See [Web Flasher Setup](docs/web-flasher.md) for the release workflow.
 - Change the OTA password after setup if you enable OTA updates.
 - Factory reset clears WiFi, Home Assistant, OTA, timezone, and entity settings.
 
+## Credits
+
+This repository is a fork of [Circle Bambu Monitor](https://github.com/MichalKMR7/circle-bambu-monitor) by MichalKMR7. The original copyright and the MIT License terms are preserved; see [LICENSE](LICENSE).
+
 ## License
 
 This project is released under the MIT License. See [LICENSE](LICENSE).
