@@ -19,7 +19,13 @@ for arg in "$@"; do
   esac
 done
 
-ESPTOOL="$(ls -1 "$HOME"/.arduino15/packages/esp32/tools/esptool_py/*/esptool 2>/dev/null | sort -V | tail -n1 || true)"
+ESPTOOL=""
+for base in "$(getent passwd "${SUDO_USER:-$USER}" 2>/dev/null | cut -d: -f6 || true)" "$HOME"; do
+  [ -z "$base" ] && continue
+  for candidate in "$base"/.arduino15/packages/esp32/tools/esptool_py/*/esptool; do
+    [ -x "$candidate" ] && ESPTOOL="$candidate"
+  done
+done
 if [ -z "$ESPTOOL" ]; then
   ESPTOOL="$(command -v esptool || command -v esptool.py || true)"
 fi
