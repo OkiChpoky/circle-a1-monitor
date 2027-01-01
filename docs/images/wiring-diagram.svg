@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900" role="img" aria-labelledby="title desc">
-  <title id="title">Circle Bambu Monitor wiring diagram</title>
+  <title id="title">Circle A1 Monitor wiring diagram</title>
   <desc id="desc">Seven-wire connection diagram between an ESP32-C3 board and a GC9A01 round TFT display.</desc>
   <defs>
     <style>
@@ -29,7 +29,7 @@
   <rect class="bg" width="1200" height="900" rx="0"/>
   <rect class="panel" x="42" y="42" width="1116" height="816" rx="28"/>
 
-  <text class="label" x="80" y="96">Circle Bambu Monitor Wiring</text>
+  <text class="label" x="80" y="96">Circle A1 Monitor Wiring</text>
   <text class="small" x="80" y="126">ESP32-C3 to GC9A01 round TFT display, 7 wires total</text>
 
   <g id="esp32">

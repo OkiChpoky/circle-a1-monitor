@@ -1,7 +1,7 @@
 # Roadmap
 
 Priorities are based on a review of firmware `v0.11.16`
-(`circle_bambu_monitor/circle_bambu_monitor.ino`). Line references point to
+(`circle_a1_monitor/circle_a1_monitor.ino`). Line references point to
 that revision and may drift as the sketch evolves.
 
 ## P0 — Security

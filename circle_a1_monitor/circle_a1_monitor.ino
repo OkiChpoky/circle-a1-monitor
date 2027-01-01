@@ -103,8 +103,8 @@ PrinterData data;
  * AP se spustí pouze pokud se zařízení nepřipojí
  * k uložené domácí WiFi.
  **********************************************************/
-const char* apSsid = "CBM";
-const char* apPass = "circlebambu";
+const char* apSsid = "A1-MON";
+const char* apPass = "circlea1mon";
 
 /**********************************************************
  * TIMERS AND STATE FLAGS
@@ -406,7 +406,7 @@ String htmlPage() {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Circle Bambu Monitor</title>
+<title>Circle A1 Monitor</title>
 <style>
 body{background:#111;color:white;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:20px;}
 .card{max-width:550px;margin:auto;background:#1c1c1e;padding:20px;border-radius:18px;}
@@ -428,7 +428,7 @@ label{display:block;margin-top:10px;}
 </head>
 <body>
 <div class="card">
-<h2>Circle Bambu Monitor</h2>
+<h2>Circle A1 Monitor</h2>
 <p class="small">Firmware: %FW_DISPLAY_VERSION%</p>
 
 <form action="/save" method="POST">
@@ -2578,7 +2578,7 @@ void setupTime() {
 void setupOta() {
   if (portalMode || WiFi.status() != WL_CONNECTED) return;
 
-  ArduinoOTA.setHostname("circle-bambu-monitor");
+  ArduinoOTA.setHostname("circle-a1-monitor");
 
   if (!cfg.otaPass.isEmpty()) {
     ArduinoOTA.setPassword(cfg.otaPass.c_str());
