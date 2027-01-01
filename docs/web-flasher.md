@@ -13,10 +13,10 @@ Circle A1 Monitor can be distributed with a browser-based installer using ESP We
 7. Update `web-installer/manifest.json` with the firmware filename and version.
 8. Host `web-installer/` over HTTPS, for example with GitHub Pages.
 
-For version `0.11.15`, the web installer expects:
+For example, for version `0.12.0`, the web installer expects:
 
 ```text
-web-installer/firmware/circle-a1-monitor-0.11.15-merged.bin
+web-installer/firmware/circle-a1-monitor-0.12.0-merged.bin
 ```
 
 ## Merged Binary
@@ -27,7 +27,7 @@ Example shape:
 
 ```bash
 esptool.py --chip esp32c3 merge_bin \
-  -o web-installer/firmware/circle-a1-monitor-0.11.15-merged.bin \
+  -o web-installer/firmware/circle-a1-monitor-0.12.0-merged.bin \
   --flash_mode dio \
   --flash_freq 40m \
   --flash_size 4MB \

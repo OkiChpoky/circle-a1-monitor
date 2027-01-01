@@ -8,11 +8,11 @@ The device includes a local web configuration portal, WiFi scanning, Home Assist
 
 ## Web Installer
 
-Flash the latest release directly from Chrome or Edge:
+No Circle A1 Monitor firmware release has been published yet. The browser installer page is a placeholder until the first build is produced:
 
 [Open Circle A1 Monitor Web Installer](https://okichpoky.github.io/circle-a1-monitor/web-installer/)
 
-The prebuilt binary in the web installer is still the upstream `0.11.16` build until the first Circle A1 Monitor release is published.
+See [Web Flasher Setup](docs/web-flasher.md) for the release workflow.
 
 ## Gallery
 
@@ -97,7 +97,7 @@ Common entity types include:
 
 ## Firmware Releases
 
-This repository includes an ESP Web Tools installer in `web-installer/` and a release firmware binary in `web-installer/firmware/`.
+This repository contains an ESP Web Tools installer scaffold in `web-installer/`. Release binaries are added to `web-installer/firmware/` together with `web-installer/manifest.json` when a firmware release is built.
 
 See [Web Flasher Setup](docs/web-flasher.md) for the release workflow.
 

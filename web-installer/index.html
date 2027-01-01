@@ -3,11 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Circle A1 Monitor Installer</title>
-  <script
-    type="module"
-    src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module">
-  </script>
+  <title>Circle A1 Monitor Install</title>er</title>
   <style>
     :root {
       color-scheme: dark;
@@ -50,34 +46,9 @@
       color: var(--text-muted);
     }
 
-    .steps {
-      margin: 24px 0;
-      padding-left: 22px;
-    }
-
-    .steps li {
-      margin: 8px 0;
-    }
-
-    esp-web-install-button {
-      --esp-tools-button-color: var(--accent);
-      --esp-tools-button-text-color: white;
-      --esp-tools-button-border-radius: 12px;
-      display: block;
-      margin-top: 24px;
-    }
-
-    button {
-      width: 100%;
-      border: 0;
-      border-radius: 12px;
-      background: var(--accent);
-      color: white;
-      font: inherit;
-      font-size: 20px;
-      font-weight: 700;
-      padding: 16px 20px;
-      cursor: pointer;
+    a {
+      color: var(--accent);
+      text-decoration: none;
     }
 
     code {
@@ -91,24 +62,11 @@
   <main>
     <section class="card">
       <h1>Circle A1 Monitor</h1>
-      <p class="muted">Install the ESP32-C3 firmware directly from your browser.</p>
+      <p class="muted">ESP32-C3 round display for Bambu Lab A1.</p>
 
-      <ol class="steps">
-        <li>Use Chrome or Edge on desktop.</li>
-        <li>Connect the ESP32-C3 with a USB data cable.</li>
-        <li>Close Arduino IDE or any serial monitor using the port.</li>
-        <li>Click install and select the ESP32-C3 serial port.</li>
-      </ol>
+      <p>No Circle A1 Monitor firmware release has been published yet, so there is nothing to flash from this page.</p>
 
-      <esp-web-install-button manifest="manifest.json">
-        <button slot="activate">Install Firmware</button>
-        <p slot="unsupported" class="muted">This browser does not support Web Serial. Use Chrome or Edge on desktop.</p>
-        <p slot="not-allowed" class="muted">Web flashing requires HTTPS or localhost.</p>
-      </esp-web-install-button>
-
-      <p class="muted" style="margin-top:24px">
-        After flashing, if no WiFi is configured the device starts a setup access point. Use the network name and password shown on the display, then open <code>192.168.4.1</code>.
-      </p>
+      <p class="muted">When the first release is built, it will be added to <code>web-installer/firmware/</code> and the browser installer will appear here. See the <a href="https://github.com/OkiChpoky/circle-a1-monitor">repository</a> for build instructions.</p>
     </section>
   </main>
 </body>
