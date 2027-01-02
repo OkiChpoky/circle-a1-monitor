@@ -65,13 +65,16 @@ the external spool).
   filament from active AMS tray / `vt_tray`, `print_error`. Filament weight
   dropped. Finish state now maps to idle, so the Finish screen expires into the
   clock instead of "Preparing".
-- [ ] **Measure memory on the C3 after enabling TLS.** Check free heap with
-  LVGL running (reference build before MQTT: 187 KB free static RAM; 0.13.0:
-  ~183 KB with 4 KB RX buffer, ~179 KB with 8 KB), tune LVGL config/buffers if
-  TLS handshake lacks memory, run a stability test on hardware. Diagnostics now
-  shows `Free heap`, `Min free heap` and `Max alloc heap`, and serial `heap`
-  prints free / min / max-alloc (`0.19.1`). Still open: record the values on
-  hardware with MQTT connected and close the item.
+- [x] **Measure memory on the C3 after enabling TLS.** Diagnostics shows
+  `Free heap`, `Min free heap` and `Max alloc heap`; serial `heap` prints free /
+  min / max-alloc (`0.19.1`). Measured on hardware 2027-01-02, firmware
+  `0.19.1`, MQTT connected (last report 1 s ago), LVGL running: serial `heap`
+  free 41,104 B / min since boot 31,684 B / max alloc block 29,684 B;
+  Diagnostics while serving the page: free 37,696 B / min 31,684 B / max alloc
+  27,636 B. Main config page is ~10.4 KB (time zone JSON is streamed from
+  `/tz-options`, 51 entries, chunked), so page building stays well within the
+  largest block. Conclusion: ~31 KB minimum free heap and a ~27–30 KB largest
+  block are sufficient; no LVGL/buffer tuning needed.
 - [x] **Update docs and web installer** for direct Bambu setup; HA mentions
   removed; WPS setup instructions kept.
 
