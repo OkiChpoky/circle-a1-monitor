@@ -126,6 +126,7 @@ Connect at `115200` baud (`python3 -m serial.tools.miniterm /dev/ttyACM0 115200`
 | `tz <number>` | Set the time zone by list index (applied immediately, saved to NVS) |
 | `tz <name\|IANA\|keyword>` | Set by exact label / IANA name or a unique keyword/city (e.g. `tz Europe/Moscow`, `tz moscow`) |
 | `tz posix <string>` | Set a custom POSIX TZ string (`Custom`) |
+| `heap` | Show free heap, minimum free heap since boot and largest allocatable block |
 | `bl` / `bl status` | Show current backlight state (percent, target, override) |
 | `bl <0-100>` | Temporary brightness override until reboot (for testing the backlight) |
 | `bl auto` | Return backlight to automatic mode |

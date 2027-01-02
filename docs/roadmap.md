@@ -68,7 +68,10 @@ the external spool).
 - [ ] **Measure memory on the C3 after enabling TLS.** Check free heap with
   LVGL running (reference build before MQTT: 187 KB free static RAM; 0.13.0:
   ~183 KB with 4 KB RX buffer, ~179 KB with 8 KB), tune LVGL config/buffers if
-  TLS handshake lacks memory, run a stability test on hardware.
+  TLS handshake lacks memory, run a stability test on hardware. Diagnostics now
+  shows `Free heap`, `Min free heap` and `Max alloc heap`, and serial `heap`
+  prints free / min / max-alloc (`0.19.1`). Still open: record the values on
+  hardware with MQTT connected and close the item.
 - [x] **Update docs and web installer** for direct Bambu setup; HA mentions
   removed; WPS setup instructions kept.
 

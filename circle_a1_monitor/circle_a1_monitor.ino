@@ -21,8 +21,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.19.0"
-#define FW_DISPLAY_VERSION "0.19.0"
+#define FW_VERSION "0.19.1"
+#define FW_DISPLAY_VERSION "0.19.1"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -326,6 +326,7 @@ void printTzStatus();
 void printTzList(String query);
 void setTimezoneFromSerial(String arg);
 void setCustomPosix(String posix);
+void printHeapStatus();
 void setupTime();
 void startDemo();
 void stopDemo();
@@ -616,6 +617,8 @@ void handleSerialCommands() {
         demoAdvance();
       } else if (cmd == "tz") {
         printTzStatus();
+      } else if (cmd == "heap") {
+        printHeapStatus();
       } else if (cmd == "tz list" || cmd.startsWith("tz list ")) {
         String filter = command.length() > 7 ? command.substring(7) : String("");
         filter.trim();
@@ -629,7 +632,7 @@ void handleSerialCommands() {
         arg.trim();
         setTimezoneFromSerial(arg);
       } else if (cmd == "help") {
-        Serial.println("Serial commands: wps, pass [new], tz [list|index|name|posix], bl [0-100|status|auto], demo [on|off|next], help");
+        Serial.println("Serial commands: wps, pass [new], tz [list|index|name|posix], bl [0-100|status|auto], demo [on|off|next], heap, help");
       } else if (cmd.length() > 0) {
         Serial.println("Unknown command. Try: help");
       }
@@ -1317,6 +1320,16 @@ void printTzStatus() {
   Serial.println("Usage: tz list [filter] | tz <index|name|IANA|keyword> | tz posix <POSIX>");
 }
 
+void printHeapStatus() {
+  Serial.print("Heap: free=");
+  Serial.print(ESP.getFreeHeap());
+  Serial.print(" bytes, min free since boot=");
+  Serial.print(ESP.getMinFreeHeap());
+  Serial.print(" bytes, max alloc block=");
+  Serial.print(ESP.getMaxAllocHeap());
+  Serial.println(" bytes");
+}
+
 void printTzList(String query) {
   String q = query;
   q.trim();
@@ -1851,6 +1864,8 @@ a{color:#00AE42;text-decoration:none;}
   addRow("IP", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString());
   addRow("RSSI", WiFi.status() == WL_CONNECTED ? String(WiFi.RSSI()) + " dBm" : "-");
   addRow("Free heap", String(ESP.getFreeHeap()));
+  addRow("Min free heap", String(ESP.getMinFreeHeap()));
+  addRow("Max alloc heap", String(ESP.getMaxAllocHeap()));
   addRow("Printer IP", cfg.printerIp.isEmpty() ? "Not set" : cfg.printerIp);
   addRow("Printer Serial", cfg.printerSerial.isEmpty() ? "Not set" : cfg.printerSerial);
   addRow("Access Code", cfg.printerAccessCode.isEmpty() ? "Not set" : "Set");
