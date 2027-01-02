@@ -90,7 +90,9 @@ the external spool).
   failed/Finish/OTA/WPS/portal stay at full brightness; Ready/Offline and
   service screens (`MQTT Link`, `WiFi Lost`, ...) dim after the timeout.
   Serial commands `bl <0-100>`, `bl auto`, `bl status` for hardware tuning, and
-  `#define TFT_BL_INVERTED` for active-low backlight drivers. Done in `0.14.0`;
+  `#define TFT_BL_INVERTED` for active-low backlight drivers. Fades use the LEDC
+  hardware fade (LAC) so steps stay smooth while `loop()` is busy with LVGL/SPI
+  (`0.14.1`). Done in `0.14.0`;
   wiring/hardware verification still pending (BL → GPIO 5 via transistor).
 - [ ] **Interactive WPS trigger (needs input hardware).** Touch controller or a
   GPIO button (e.g. BOOT/GPIO9) to start WPS manually, e.g. to switch to

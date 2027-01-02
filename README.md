@@ -48,7 +48,7 @@ Adjust the pin definitions near the top of `circle_a1_monitor.ino` if your board
 
 ### Backlight brightness
 
-`BL` is driven from GPIO 5 with 20 kHz LEDC PWM through an NPN/MOSFET transistor (module pin `BL` must not be fed directly from a GPIO). The backlight is gamma-corrected, so the configured percentage matches perceived brightness, and changes fade smoothly (~0.8 s).
+`BL` is driven from GPIO 5 with 20 kHz LEDC PWM through an NPN/MOSFET transistor (module pin `BL` must not be fed directly from a GPIO). The backlight is gamma-corrected, so the configured percentage matches perceived brightness; transitions use the LEDC hardware fade (~0.8 s) so they stay smooth regardless of display/MQTT load.
 
 - **Display Brightness** (default 80%) — used while printing, preparing, paused, failed, during the Finish screen, OTA, WPS and the setup portal. Also used for Ready/Offline and service screens (`MQTT Link`, `WiFi Lost`, ...) until the dim timeout expires.
 - **Dim Brightness** (default 15%) — applied after the timeout on the Ready/clock screen, Offline and service screens. Printing and setup screens never dim.

@@ -21,8 +21,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.14.0"
-#define FW_DISPLAY_VERSION "0.14.0"
+#define FW_VERSION "0.14.1"
+#define FW_DISPLAY_VERSION "0.14.1"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -156,9 +156,7 @@ const unsigned long wpsTimeoutMs = 120000UL;
 
 bool blReady = false;
 uint16_t blGammaTable[101];
-float blCurrentPct = 80.0f;
-uint8_t blAppliedPct = 255;
-unsigned long blLastUpdateMs = 0;
+uint8_t blTargetPct = 80;
 unsigned long blLastActivityMs = 0;
 unsigned long blLastKeyMs = 0;
 String blLastStateKey = "";
@@ -243,7 +241,8 @@ bool isValidIpv4(String value);
 
 void backlightInit();
 void backlightSetImmediate(uint8_t pct);
-void backlightApplyPercent(uint8_t pct);
+uint32_t backlightDutyForPercent(uint8_t pct);
+uint8_t backlightPercentFromDuty(uint32_t duty);
 void serviceBacklight();
 uint8_t backlightTargetPercent(unsigned long now);
 bool nightModeActive();
@@ -2332,6 +2331,9 @@ String statusText() {
  * dim to the configured dim level after the timeout.
  * Night mode dims the Ready/clock screen immediately
  * between 22:00 and 07:00 local time.
+ *
+ * Fades use the LEDC hardware fade (LAC), so transitions
+ * stay smooth even when loop() is blocked by LVGL/SPI.
  **********************************************************/
 bool nightModeActive() {
   if (!cfg.nightMode) return false;
@@ -2343,17 +2345,32 @@ bool nightModeActive() {
   return t->tm_hour >= 22 || t->tm_hour < 7;
 }
 
-void backlightApplyPercent(uint8_t pct) {
-  if (!blReady) return;
+uint32_t backlightDutyForPercent(uint8_t pct) {
   if (pct > 100) pct = 100;
-  if (pct == blAppliedPct) return;
-
-  blAppliedPct = pct;
   uint32_t duty = blGammaTable[pct];
 #ifdef TFT_BL_INVERTED
   duty = BL_PWM_MAX - duty;
 #endif
-  ledcWrite(TFT_BL, duty);
+  return duty;
+}
+
+uint8_t backlightPercentFromDuty(uint32_t duty) {
+#ifdef TFT_BL_INVERTED
+  duty = duty >= BL_PWM_MAX ? 0 : BL_PWM_MAX - duty;
+#endif
+  uint8_t best = 0;
+  uint32_t bestDiff = 0xFFFFFFFFUL;
+
+  for (uint8_t i = 0; i <= 100; i++) {
+    uint32_t d = blGammaTable[i];
+    uint32_t diff = d > duty ? d - duty : duty - d;
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = i;
+    }
+  }
+
+  return best;
 }
 
 void backlightInit() {
@@ -2364,16 +2381,16 @@ void backlightInit() {
 
   ledcAttach(TFT_BL, BL_PWM_FREQ, BL_PWM_RES);
   blReady = true;
-  blAppliedPct = 255;
-  blCurrentPct = 80.0f;
-  backlightApplyPercent(80);
+  backlightSetImmediate(80);
 }
 
 void backlightSetImmediate(uint8_t pct) {
   if (pct > 100) pct = 100;
-  blCurrentPct = (float)pct;
-  blLastUpdateMs = millis();
-  backlightApplyPercent(pct);
+  blTargetPct = pct;
+
+  if (blReady) {
+    ledcWrite(TFT_BL, backlightDutyForPercent(pct));
+  }
 }
 
 void backlightStateKeyUpdate(unsigned long now) {
@@ -2426,31 +2443,28 @@ void serviceBacklight() {
   backlightStateKeyUpdate(now);
 
   uint8_t target = backlightTargetPercent(now);
+  if (target == blTargetPct) return;
 
-  if (blLastUpdateMs == 0) {
-    blLastUpdateMs = now;
+  uint32_t targetDuty = backlightDutyForPercent(target);
+  uint32_t currentDuty = ledcRead(TFT_BL);
+
+  blTargetPct = target;
+
+  if (targetDuty == currentDuty) return;
+
+  uint32_t diff = targetDuty > currentDuty ? targetDuty - currentDuty : currentDuty - targetDuty;
+  int fadeMs = (int)(800UL * diff / BL_PWM_MAX);
+  if (fadeMs < 120) fadeMs = 120;
+  if (fadeMs > 1500) fadeMs = 1500;
+
+  // Hardware fade keeps the transition smooth regardless of loop() blocking.
+  if (!ledcFade(TFT_BL, currentDuty, targetDuty, fadeMs)) {
+    ledcWrite(TFT_BL, targetDuty);
   }
-
-  float dt = (float)(now - blLastUpdateMs) / 1000.0f;
-  blLastUpdateMs = now;
-  if (dt > 0.25f) dt = 0.25f;
-
-  // Fade across the full 0-100% range in about 0.8 s.
-  float step = 125.0f * dt;
-
-  if (blCurrentPct < target) {
-    blCurrentPct += step;
-    if (blCurrentPct > target) blCurrentPct = (float)target;
-  } else if (blCurrentPct > target) {
-    blCurrentPct -= step;
-    if (blCurrentPct < target) blCurrentPct = (float)target;
-  }
-
-  backlightApplyPercent((uint8_t)lroundf(blCurrentPct));
 }
 
 String backlightStatusText() {
-  String text = String((int)lroundf(blCurrentPct)) + "% (target ";
+  String text = String(backlightPercentFromDuty(ledcRead(TFT_BL))) + "% (target ";
   text += String(backlightTargetPercent(millis())) + "%, ";
   text += String(cfg.brightness) + "/" + String(cfg.dimBrightness) + "%, ";
   text += String(cfg.dimTimeoutSec) + "s";
@@ -2462,7 +2476,7 @@ String backlightStatusText() {
 
 void printBacklightStatus() {
   Serial.print("Backlight: current=");
-  Serial.print((int)lroundf(blCurrentPct));
+  Serial.print(backlightPercentFromDuty(ledcRead(TFT_BL)));
   Serial.print("% target=");
   Serial.print(backlightTargetPercent(millis()));
   Serial.print("% bright=");
