@@ -82,6 +82,16 @@ the external spool).
   factory reset the device starts a 2-minute WPS window by itself, showing
   `WPS Setup`, a countdown and `Press router WPS button`; it falls back to the
   AP portal on timeout. Done in `0.12.2`.
+- [x] **Backlight brightness control (PWM on GPIO 5).** LEDC 20 kHz PWM through
+  an external transistor, gamma-corrected duty and smooth fades. Web UI fields
+  for full brightness, dim brightness, dim timeout and night mode (Ready/clock
+  screen dimmed 22:00–07:00, requires NTP time); settings stored in NVS under
+  `bright_pct`, `dim_pct`, `dim_sec`, `night_mode`. Printing/preparing/paused/
+  failed/Finish/OTA/WPS/portal stay at full brightness; Ready/Offline and
+  service screens (`MQTT Link`, `WiFi Lost`, ...) dim after the timeout.
+  Serial commands `bl <0-100>`, `bl auto`, `bl status` for hardware tuning, and
+  `#define TFT_BL_INVERTED` for active-low backlight drivers. Done in `0.14.0`;
+  wiring/hardware verification still pending (BL → GPIO 5 via transistor).
 - [ ] **Interactive WPS trigger (needs input hardware).** Touch controller or a
   GPIO button (e.g. BOOT/GPIO9) to start WPS manually, e.g. to switch to
   another network. Not possible with the current 7-wire GC9A01 setup.
@@ -131,3 +141,5 @@ the external spool).
   works).
 - [ ] Stage-table mapping for other Bambu models if support is ever extended.
 - [ ] HTTPS/WSS or local TLS for the web UI (currently plain HTTP Basic auth).
+- [ ] Configurable night-mode window (currently fixed 22:00–07:00) and optional
+  per-state brightness if the fixed levels are not enough.

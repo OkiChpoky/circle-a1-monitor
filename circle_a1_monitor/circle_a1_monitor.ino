@@ -11,6 +11,7 @@
 #include <lvgl.h>
 #include <time.h>
 #include <stdlib.h>
+#include <math.h>
 #include <esp_system.h>
 #include "esp_wps.h"
 #include "esp_wifi.h"
@@ -20,8 +21,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.13.4"
-#define FW_DISPLAY_VERSION "0.13.4"
+#define FW_VERSION "0.14.0"
+#define FW_DISPLAY_VERSION "0.14.0"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -31,6 +32,7 @@
 #define TFT_RST  3
 #define TFT_SCLK 4
 #define TFT_MOSI 6
+#define TFT_BL   5
 
 SPIClass spi(FSPI);
 Adafruit_GC9A01A tft(&spi, TFT_DC, TFT_CS, TFT_RST);
@@ -64,6 +66,11 @@ struct Config {
   String webPass;
   String tzName;
   String tzPosix;
+
+  uint8_t brightness = 80;
+  uint8_t dimBrightness = 15;
+  uint16_t dimTimeoutSec = 60;
+  bool nightMode = true;
 };
 
 /**********************************************************
@@ -133,6 +140,29 @@ volatile bool wpsSucceeded = false;
 volatile bool wpsFailed = false;
 unsigned long wpsStartedMs = 0;
 const unsigned long wpsTimeoutMs = 120000UL;
+
+/**********************************************************
+ * BACKLIGHT STATE
+ *
+ * Backlight is driven from TFT_BL through an external
+ * transistor using LEDC PWM. Duty is gamma-corrected so
+ * the perceived brightness changes linearly.
+ **********************************************************/
+#define BL_PWM_FREQ 20000
+#define BL_PWM_RES  10
+#define BL_PWM_MAX  1023
+// Uncomment if the backlight transistor is active-low (inverted).
+// #define TFT_BL_INVERTED
+
+bool blReady = false;
+uint16_t blGammaTable[101];
+float blCurrentPct = 80.0f;
+uint8_t blAppliedPct = 255;
+unsigned long blLastUpdateMs = 0;
+unsigned long blLastActivityMs = 0;
+unsigned long blLastKeyMs = 0;
+String blLastStateKey = "";
+int blOverridePct = -1;
 
 /**********************************************************
  * WEB UI AUTH / CSRF HELPERS
@@ -211,6 +241,15 @@ void normalizeTimeZoneConfig();
 bool printerConfigured();
 bool isValidIpv4(String value);
 
+void backlightInit();
+void backlightSetImmediate(uint8_t pct);
+void backlightApplyPercent(uint8_t pct);
+void serviceBacklight();
+uint8_t backlightTargetPercent(unsigned long now);
+bool nightModeActive();
+String backlightStatusText();
+void printBacklightStatus();
+
 /**********************************************************
  * TIME HELPER
  *
@@ -259,9 +298,18 @@ void loadConfig() {
   cfg.webPass = prefs.getString("web_pass", "");
   cfg.tzName = prefs.getString("tz_name", defaultTzName);
   cfg.tzPosix = prefs.getString("tz_posix", defaultTzPosix);
+  cfg.brightness = prefs.getUChar("bright_pct", 80);
+  cfg.dimBrightness = prefs.getUChar("dim_pct", 15);
+  cfg.dimTimeoutSec = prefs.getUShort("dim_sec", 60);
+  cfg.nightMode = prefs.getBool("night_mode", true);
   prefs.end();
 
   normalizeTimeZoneConfig();
+
+  if (cfg.brightness < 5 || cfg.brightness > 100) cfg.brightness = 80;
+  if (cfg.dimBrightness > 100) cfg.dimBrightness = 100;
+  if (cfg.dimBrightness > cfg.brightness) cfg.dimBrightness = cfg.brightness;
+  if (cfg.dimTimeoutSec > 3600) cfg.dimTimeoutSec = 3600;
 
   if (cfg.webPass.length() < 8) {
     cfg.webPass = randomHex(6);
@@ -288,6 +336,10 @@ void saveConfig() {
   prefs.putString("web_pass", cfg.webPass);
   prefs.putString("tz_name", cfg.tzName);
   prefs.putString("tz_posix", cfg.tzPosix);
+  prefs.putUChar("bright_pct", cfg.brightness);
+  prefs.putUChar("dim_pct", cfg.dimBrightness);
+  prefs.putUShort("dim_sec", cfg.dimTimeoutSec);
+  prefs.putBool("night_mode", cfg.nightMode);
   prefs.end();
 }
 
@@ -420,8 +472,33 @@ void handleSerialCommands() {
         if (!startWps()) {
           Serial.println("WPS could not be started");
         }
+      } else if (command == "bl" || command == "bl status" || command == "brightness") {
+        printBacklightStatus();
+      } else if (command.startsWith("bl ")) {
+        String arg = command.substring(3);
+        arg.trim();
+
+        if (arg == "auto") {
+          blOverridePct = -1;
+          Serial.println("Backlight override cleared (automatic mode)");
+        } else {
+          bool digitsOnly = arg.length() > 0;
+          for (size_t i = 0; i < arg.length(); i++) {
+            if (arg[i] < '0' || arg[i] > '9') digitsOnly = false;
+          }
+
+          int pct = digitsOnly ? arg.toInt() : -1;
+          if (pct >= 0 && pct <= 100) {
+            blOverridePct = pct;
+            Serial.print("Backlight override: ");
+            Serial.print(pct);
+            Serial.println("% (send 'bl auto' to restore automatic mode)");
+          } else {
+            Serial.println("Usage: bl [0-100|status|auto]");
+          }
+        }
       } else if (command == "help") {
-        Serial.println("Serial commands: wps, help");
+        Serial.println("Serial commands: wps, bl [0-100|status|auto], help");
       } else if (command.length() > 0) {
         Serial.println("Unknown command. Try: help");
       }
@@ -644,6 +721,17 @@ label{display:block;margin-top:10px;}
 <input id="web_pass" name="web_pass" type="password" value="" placeholder="New password (leave blank to keep current)">
 <button class="secondary" type="button" onclick="togglePassword('web_pass',this)">Show password</button>
 <p class="small">User name: <b>admin</b>. Minimum 8 characters. Shown on the device display during setup.</p>
+
+<label>Display Brightness (%)</label>
+<input name="bright_pct" type="number" min="5" max="100" value="%BRIGHT_PCT%">
+
+<label>Dim Brightness (%)</label>
+<input name="dim_pct" type="number" min="0" max="100" value="%DIM_PCT%">
+
+<label>Dim After (seconds)</label>
+<input name="dim_sec" type="number" min="0" max="3600" value="%DIM_SEC%">
+<p class="small">Backlight PWM on GPIO 5. Dimming applies to the Ready/clock screen and to service screens (MQTT Link, WiFi Lost, etc.) after the timeout; printing and setup screens stay at full brightness. 0 = never dim.</p>
+<label style="display:flex;align-items:center;gap:8px;margin-top:6px;"><input type="checkbox" name="night_mode" value="1" style="width:auto;margin:0" %NIGHT_CHECKED%> Night mode (Ready screen dimmed 22:00-07:00)</label>
 
 <label>Time Zone</label>
 <input id="tz_name" name="tz_name" value="%TZ_NAME%" autocomplete="off">
@@ -871,6 +959,10 @@ window.addEventListener('load',setupTimeZoneAutocomplete);
   page.replace("%PRN_SERIAL%", htmlEscape(cfg.printerSerial));
   page.replace("%TZ_NAME%", htmlEscape(cfg.tzName));
   page.replace("%TZ_POSIX%", htmlEscape(cfg.tzPosix));
+  page.replace("%BRIGHT_PCT%", String(cfg.brightness));
+  page.replace("%DIM_PCT%", String(cfg.dimBrightness));
+  page.replace("%DIM_SEC%", String(cfg.dimTimeoutSec));
+  page.replace("%NIGHT_CHECKED%", cfg.nightMode ? "checked" : "");
   return page;
 }
 
@@ -936,6 +1028,7 @@ a{color:#00AE42;text-decoration:none;}
   addRow("POSIX TZ", cfg.tzPosix);
   addRow("OTA", otaReady ? (otaActive ? "Updating " + String(otaProgress) + "%" : "Ready") : "Disabled");
   addRow("OTA Password", cfg.otaPass.isEmpty() ? "Not set" : "Set");
+  addRow("Backlight", backlightStatusText());
   addRow("Phase", data.phase);
   addRow("Status", data.status);
   addRow("Progress", isnan(data.progress) ? "-" : String(data.progress, 1));
@@ -1110,6 +1203,9 @@ void handleSave() {
   String printerCode = server.arg("prn_code");
   String otaPass = server.arg("ota_pass");
   String webPass = server.arg("web_pass");
+  int brightPct = server.hasArg("bright_pct") ? server.arg("bright_pct").toInt() : (int)cfg.brightness;
+  int dimPct = server.hasArg("dim_pct") ? server.arg("dim_pct").toInt() : (int)cfg.dimBrightness;
+  int dimSec = server.hasArg("dim_sec") ? server.arg("dim_sec").toInt() : (int)cfg.dimTimeoutSec;
 
   printerIp.trim();
   printerSerial.trim();
@@ -1135,6 +1231,23 @@ void handleSave() {
     return;
   }
 
+  if (brightPct < 5 || brightPct > 100) {
+    server.send(400, "text/plain", "Brightness must be between 5 and 100");
+    return;
+  }
+
+  if (dimPct < 0 || dimPct > 100) {
+    server.send(400, "text/plain", "Dim brightness must be between 0 and 100");
+    return;
+  }
+
+  if (dimSec < 0 || dimSec > 3600) {
+    server.send(400, "text/plain", "Dim timeout must be between 0 and 3600 seconds");
+    return;
+  }
+
+  if (dimPct > brightPct) dimPct = brightPct;
+
   cfg.wifiSsid = wifiSsid;
   if (!wifiPass.isEmpty()) cfg.wifiPass = wifiPass;
   cfg.printerIp = printerIp;
@@ -1152,6 +1265,11 @@ void handleSave() {
   cfg.tzName = server.arg("tz_name");
   cfg.tzPosix = server.arg("tz_posix");
   normalizeTimeZoneConfig();
+
+  cfg.brightness = (uint8_t)brightPct;
+  cfg.dimBrightness = (uint8_t)dimPct;
+  cfg.dimTimeoutSec = (uint16_t)dimSec;
+  cfg.nightMode = server.hasArg("night_mode");
 
   saveConfig();
 
@@ -2206,6 +2324,166 @@ String statusText() {
 }
 
 /**********************************************************
+ * BACKLIGHT CONTROL
+ *
+ * Full brightness while printing/preparing/paused/failed,
+ * during Finish, OTA, WPS and the setup portal. Ready/clock,
+ * Offline and service screens (MQTT Link, WiFi Lost, ...)
+ * dim to the configured dim level after the timeout.
+ * Night mode dims the Ready/clock screen immediately
+ * between 22:00 and 07:00 local time.
+ **********************************************************/
+bool nightModeActive() {
+  if (!cfg.nightMode) return false;
+
+  time_t now = time(nullptr);
+  if (now < 100000) return false;
+
+  struct tm* t = localtime(&now);
+  return t->tm_hour >= 22 || t->tm_hour < 7;
+}
+
+void backlightApplyPercent(uint8_t pct) {
+  if (!blReady) return;
+  if (pct > 100) pct = 100;
+  if (pct == blAppliedPct) return;
+
+  blAppliedPct = pct;
+  uint32_t duty = blGammaTable[pct];
+#ifdef TFT_BL_INVERTED
+  duty = BL_PWM_MAX - duty;
+#endif
+  ledcWrite(TFT_BL, duty);
+}
+
+void backlightInit() {
+  for (int i = 0; i <= 100; i++) {
+    float v = (float)i / 100.0f;
+    blGammaTable[i] = (uint16_t)lroundf(powf(v, 2.2f) * (float)BL_PWM_MAX);
+  }
+
+  ledcAttach(TFT_BL, BL_PWM_FREQ, BL_PWM_RES);
+  blReady = true;
+  blAppliedPct = 255;
+  blCurrentPct = 80.0f;
+  backlightApplyPercent(80);
+}
+
+void backlightSetImmediate(uint8_t pct) {
+  if (pct > 100) pct = 100;
+  blCurrentPct = (float)pct;
+  blLastUpdateMs = millis();
+  backlightApplyPercent(pct);
+}
+
+void backlightStateKeyUpdate(unsigned long now) {
+  if (now - blLastKeyMs < 250) return;
+  blLastKeyMs = now;
+
+  String key = statusText();
+  key += '|';
+  key += serviceStatusTitle();
+
+  if (portalMode) key += 'P';
+  if (wpsActive) key += 'W';
+  if (otaActive) key += 'O';
+
+  if (key != blLastStateKey) {
+    blLastStateKey = key;
+    blLastActivityMs = now;
+  }
+}
+
+uint8_t backlightTargetPercent(unsigned long now) {
+  if (blOverridePct >= 0) return (uint8_t)blOverridePct;
+
+  bool active = portalMode || wpsActive || otaActive ||
+                finishDisplayActive() ||
+                data.status == "failed" ||
+                objectDetection() ||
+                statusPaused() ||
+                isPrinting() ||
+                (!isIdleOrOffline() && printerDataSeen);
+
+  if (active) return cfg.brightness;
+
+  if (cfg.dimTimeoutSec == 0) return cfg.brightness;
+
+  if (cfg.nightMode && isIdleOrOffline() && !serviceStatusActive() && nightModeActive()) {
+    return cfg.dimBrightness;
+  }
+
+  unsigned long timeoutMs = (unsigned long)cfg.dimTimeoutSec * 1000UL;
+  if (now - blLastActivityMs >= timeoutMs) return cfg.dimBrightness;
+
+  return cfg.brightness;
+}
+
+void serviceBacklight() {
+  if (!blReady) return;
+
+  unsigned long now = millis();
+  backlightStateKeyUpdate(now);
+
+  uint8_t target = backlightTargetPercent(now);
+
+  if (blLastUpdateMs == 0) {
+    blLastUpdateMs = now;
+  }
+
+  float dt = (float)(now - blLastUpdateMs) / 1000.0f;
+  blLastUpdateMs = now;
+  if (dt > 0.25f) dt = 0.25f;
+
+  // Fade across the full 0-100% range in about 0.8 s.
+  float step = 125.0f * dt;
+
+  if (blCurrentPct < target) {
+    blCurrentPct += step;
+    if (blCurrentPct > target) blCurrentPct = (float)target;
+  } else if (blCurrentPct > target) {
+    blCurrentPct -= step;
+    if (blCurrentPct < target) blCurrentPct = (float)target;
+  }
+
+  backlightApplyPercent((uint8_t)lroundf(blCurrentPct));
+}
+
+String backlightStatusText() {
+  String text = String((int)lroundf(blCurrentPct)) + "% (target ";
+  text += String(backlightTargetPercent(millis())) + "%, ";
+  text += String(cfg.brightness) + "/" + String(cfg.dimBrightness) + "%, ";
+  text += String(cfg.dimTimeoutSec) + "s";
+  if (cfg.nightMode) text += ", night";
+  if (blOverridePct >= 0) text += ", override " + String(blOverridePct) + "%";
+  text += ")";
+  return text;
+}
+
+void printBacklightStatus() {
+  Serial.print("Backlight: current=");
+  Serial.print((int)lroundf(blCurrentPct));
+  Serial.print("% target=");
+  Serial.print(backlightTargetPercent(millis()));
+  Serial.print("% bright=");
+  Serial.print(cfg.brightness);
+  Serial.print("% dim=");
+  Serial.print(cfg.dimBrightness);
+  Serial.print("% timeout=");
+  Serial.print(cfg.dimTimeoutSec);
+  Serial.print("s night=");
+  Serial.print(cfg.nightMode ? "on" : "off");
+  Serial.print(" nightActive=");
+  Serial.print(nightModeActive() ? "yes" : "no");
+  if (blOverridePct >= 0) {
+    Serial.print(" override=");
+    Serial.print(blOverridePct);
+    Serial.print("%");
+  }
+  Serial.println();
+}
+
+/**********************************************************
  * FINISH LOGIC
  *
  * Po dokončení zobrazí krátce obrazovku Finish.
@@ -2711,6 +2989,7 @@ void setupDisplay() {
   tft.begin();
   tft.setRotation(0);
   tft.fillScreen(GC9A01A_BLACK);
+  backlightInit();
 
   lv_init();
 
@@ -2741,6 +3020,7 @@ void setup() {
   setupDisplay();
   showBootMessage("Starting", "Loading config");
   loadConfig();
+  backlightSetImmediate(cfg.brightness);
 
   csrfToken = randomHex(16);
   mqttClientId = "circle-a1-" + randomHex(4);
@@ -2795,6 +3075,7 @@ void setup() {
 void loop() {
   serviceWps();
   handleSerialCommands();
+  serviceBacklight();
 
   uint32_t now = millis();
   lv_tick_inc(now - lastTick);

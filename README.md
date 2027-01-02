@@ -42,10 +42,22 @@ The default firmware pin mapping is:
 | RST | GPIO 3 |
 | SCL / SCLK | GPIO 4 |
 | SDA / MOSI | GPIO 6 |
+| BL / LED | GPIO 5 (PWM via transistor) |
 
 Adjust the pin definitions near the top of `circle_a1_monitor.ino` if your board is wired differently.
 
-If your display exposes a `BL` or `LED` pin, connect it to `3V3` for an always-on backlight, or wire it to a GPIO and adjust the firmware.
+### Backlight brightness
+
+`BL` is driven from GPIO 5 with 20 kHz LEDC PWM through an NPN/MOSFET transistor (module pin `BL` must not be fed directly from a GPIO). The backlight is gamma-corrected, so the configured percentage matches perceived brightness, and changes fade smoothly (~0.8 s).
+
+- **Display Brightness** (default 80%) — used while printing, preparing, paused, failed, during the Finish screen, OTA, WPS and the setup portal. Also used for Ready/Offline and service screens (`MQTT Link`, `WiFi Lost`, ...) until the dim timeout expires.
+- **Dim Brightness** (default 15%) — applied after the timeout on the Ready/clock screen, Offline and service screens. Printing and setup screens never dim.
+- **Dim After** (default 60 s) — timeout after the last state change; `0` disables dimming entirely.
+- **Night mode** (default on) — between 22:00 and 07:00 local time (requires NTP time) the Ready/clock screen uses Dim Brightness immediately instead of waiting for the timeout.
+
+All four values are configurable in the web UI. For testing without reflashing, the serial console accepts `bl <0-100>` (temporary override until reboot), `bl auto` (back to automatic mode) and `bl status`. If the backlight is inverted on your board, uncomment `#define TFT_BL_INVERTED` in the sketch.
+
+If your display exposes a `BL` or `LED` pin and you have no transistor wired, connect it to `3V3` for an always-on backlight; the firmware still boots fine with GPIO 5 unconnected.
 
 ## Arduino Libraries
 
