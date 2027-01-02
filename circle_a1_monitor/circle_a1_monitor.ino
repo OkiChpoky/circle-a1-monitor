@@ -21,8 +21,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.17.1"
-#define FW_DISPLAY_VERSION "0.17.1"
+#define FW_VERSION "0.18.0"
+#define FW_DISPLAY_VERSION "0.18.0"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -144,6 +144,24 @@ volatile bool wpsSucceeded = false;
 volatile bool wpsFailed = false;
 unsigned long wpsStartedMs = 0;
 const unsigned long wpsTimeoutMs = 120000UL;
+
+/**********************************************************
+ * WIFI CONNECTION WATCHDOG
+ *
+ * Own reconnect loop with backoff (the core auto-reconnect
+ * is disabled). After a long outage the setup portal is
+ * reopened; it closes again automatically once the station
+ * reconnects.
+ **********************************************************/
+const unsigned long wifiRetryMinMs = 2000;
+const unsigned long wifiRetryMaxMs = 30000;
+const unsigned long wifiPortalReopenMs = 300000UL;
+
+bool wifiWasConnected = false;
+unsigned long wifiDisconnectedSinceMs = 0;
+unsigned long wifiLastAttemptMs = 0;
+unsigned long wifiRetryDelayMs = wifiRetryMinMs;
+bool webServerStarted = false;
 
 /**********************************************************
  * BACKLIGHT STATE
@@ -302,6 +320,8 @@ void serviceButton();
 void clearStoredConfig();
 void mqttDisconnect();
 void serviceDemo();
+void serviceWifi();
+void exitPortalMode();
 void startDemo();
 void stopDemo();
 void demoAdvance();
@@ -528,16 +548,38 @@ void handleSerialCommands() {
 
     if (c == '\n') {
       command.trim();
-      command.toLowerCase();
+      String cmd = command;
+      cmd.toLowerCase();
 
-      if (command == "wps") {
+      if (cmd == "wps") {
         if (!startWps()) {
           Serial.println("WPS could not be started");
         }
-      } else if (command == "bl" || command == "bl status" || command == "brightness") {
+      } else if (cmd == "pass") {
+        Serial.print("Web UI login: ");
+        Serial.print(webAuthUser);
+        Serial.print(" / ");
+        Serial.println(cfg.webPass);
+      } else if (cmd.startsWith("pass ")) {
+        String newPass = command.substring(5);
+        newPass.trim();
+
+        if (newPass.length() < 8) {
+          Serial.println("Web UI password must be at least 8 characters");
+        } else if (newPass.length() > 64) {
+          Serial.println("Web UI password is too long (max 64)");
+        } else {
+          cfg.webPass = newPass;
+          saveConfig();
+          Serial.print("Web UI password updated: ");
+          Serial.print(webAuthUser);
+          Serial.print(" / ");
+          Serial.println(cfg.webPass);
+        }
+      } else if (cmd == "bl" || cmd == "bl status" || cmd == "brightness") {
         printBacklightStatus();
-      } else if (command.startsWith("bl ")) {
-        String arg = command.substring(3);
+      } else if (cmd.startsWith("bl ")) {
+        String arg = cmd.substring(3);
         arg.trim();
 
         if (arg == "auto") {
@@ -559,22 +601,22 @@ void handleSerialCommands() {
             Serial.println("Usage: bl [0-100|status|auto]");
           }
         }
-      } else if (command == "demo") {
+      } else if (cmd == "demo") {
         printDemoStatus();
-      } else if (command == "demo on") {
+      } else if (cmd == "demo on") {
         startDemo();
-      } else if (command == "demo off") {
+      } else if (cmd == "demo off") {
         stopDemo();
-      } else if (command == "demo next") {
+      } else if (cmd == "demo next") {
         demoAdvance();
-      } else if (command == "help") {
-        Serial.println("Serial commands: wps, bl [0-100|status|auto], demo [on|off|next], help");
-      } else if (command.length() > 0) {
+      } else if (cmd == "help") {
+        Serial.println("Serial commands: wps, pass [new], bl [0-100|status|auto], demo [on|off|next], help");
+      } else if (cmd.length() > 0) {
         Serial.println("Unknown command. Try: help");
       }
 
       command = "";
-    } else if (command.length() < 32) {
+    } else if (command.length() < 80) {
       command += c;
     }
   }
@@ -849,7 +891,8 @@ void handleBootSingleClick() {
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Button: WiFi reconnect");
-    WiFi.reconnect();
+    wifiLastAttemptMs = 0;
+    wifiRetryDelayMs = wifiRetryMinMs;
     uiDirty = true;
     return;
   }
@@ -1841,6 +1884,8 @@ void handleWpsStart() {
 }
 
 void setupWebServer() {
+  if (webServerStarted) return;
+
   server.on("/", handleRoot);
   server.on("/save", HTTP_POST, handleSave);
   server.on("/diagnostics", handleDiagnostics);
@@ -1850,6 +1895,7 @@ void setupWebServer() {
   server.on("/factory-reset-confirm", HTTP_POST, handleFactoryResetConfirm);
   server.on("/wps", HTTP_POST, handleWpsStart);
   server.begin();
+  webServerStarted = true;
 
   Serial.println("Web server started");
 }
@@ -3583,6 +3629,7 @@ void setupTime() {
  * OTA UPDATE SETUP
  **********************************************************/
 void setupOta() {
+  if (otaReady) return;
   if (portalMode || WiFi.status() != WL_CONNECTED) return;
 
   if (cfg.otaPass.isEmpty()) {
@@ -3625,6 +3672,98 @@ void setupOta() {
   otaReady = true;
 
   Serial.println("OTA ready");
+}
+
+/**********************************************************
+ * WIFI WATCHDOG
+ *
+ * Own reconnect loop with backoff and portal handling:
+ * - portal mode exits automatically when the STA reconnects;
+ * - a long outage reopens the setup portal until WiFi returns.
+ **********************************************************/
+void exitPortalMode() {
+  portalMode = false;
+
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+
+  Serial.println("Portal stopped: WiFi connected");
+  Serial.print("STA IP: ");
+  Serial.println(WiFi.localIP());
+
+  setupTime();
+  setupOta();
+
+  mqttAttemptCount = 0;
+  mqttRetryDelayMs = 0;
+  mqttLastAttemptMs = 0;
+  uiDirty = true;
+}
+
+void serviceWifi() {
+  bool connected = WiFi.status() == WL_CONNECTED;
+  unsigned long now = millis();
+
+  if (connected) {
+    if (portalMode) {
+      exitPortalMode();
+    }
+
+    if (!wifiWasConnected) {
+      wifiWasConnected = true;
+      wifiDisconnectedSinceMs = 0;
+      wifiRetryDelayMs = wifiRetryMinMs;
+
+      Serial.println("WiFi connected");
+      Serial.print("STA IP: ");
+      Serial.println(WiFi.localIP());
+
+      mqttAttemptCount = 0;
+      mqttRetryDelayMs = 0;
+      mqttLastAttemptMs = 0;
+      uiDirty = true;
+    }
+
+    return;
+  }
+
+  if (wifiWasConnected) {
+    wifiWasConnected = false;
+    wifiDisconnectedSinceMs = now;
+    wifiRetryDelayMs = wifiRetryMinMs;
+    wifiLastAttemptMs = now;
+
+    Serial.println("WiFi lost, reconnecting...");
+    uiDirty = true;
+  } else if (wifiDisconnectedSinceMs == 0) {
+    wifiDisconnectedSinceMs = now;
+    wifiLastAttemptMs = now;
+  }
+
+  if (cfg.wifiSsid.isEmpty() || wpsActive) {
+    return;
+  }
+
+  if (now - wifiLastAttemptMs >= wifiRetryDelayMs) {
+    wifiLastAttemptMs = now;
+
+    Serial.print("WiFi retry, delay was ");
+    Serial.print(wifiRetryDelayMs);
+    Serial.println(" ms");
+
+    WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
+
+    if (wifiRetryDelayMs < wifiRetryMaxMs) {
+      wifiRetryDelayMs *= 2;
+      if (wifiRetryDelayMs > wifiRetryMaxMs) wifiRetryDelayMs = wifiRetryMaxMs;
+    }
+  }
+
+  if (!portalMode && now - wifiDisconnectedSinceMs >= wifiPortalReopenMs) {
+    Serial.println("WiFi lost for too long, reopening setup portal");
+    startPortal();
+    uiDirty = true;
+  }
 }
 
 /**********************************************************
@@ -3673,6 +3812,7 @@ void setup() {
   csrfToken = randomHex(16);
   mqttClientId = "circle-a1-" + randomHex(4);
   WiFi.onEvent(onWifiWpsEvent);
+  WiFi.setAutoReconnect(false);
   Serial.print("Web UI login: ");
   Serial.print(webAuthUser);
   Serial.print(" / ");
@@ -3722,6 +3862,7 @@ void setup() {
  **********************************************************/
 void loop() {
   serviceWps();
+  serviceWifi();
   serviceButton();
   handleSerialCommands();
   serviceDemo();

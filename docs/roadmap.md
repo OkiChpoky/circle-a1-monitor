@@ -129,22 +129,29 @@ the external spool).
     selectable); now focus selects the text and shows the full scrollable list,
     filtering only while typing.
   - Done in `0.15.0`.
-- [ ] **Exit portal mode when WiFi comes back.** If the station reconnects after
-  `startPortal()`, `portalMode` stays `true`: the AP is never stopped and
-  `setupTime()` / `setupOta()` / the printer connection never start. Add a
-  transition in `loop()`.
-- [ ] **Explicit WiFi reconnect logic** (own retry/backoff instead of relying
-  only on the core's `autoReconnect` default), and decide whether a long WiFi
-  loss should reopen the setup portal.
+- [x] **Exit portal mode when WiFi comes back.** `serviceWifi()` in `loop()`
+  watches the station: when it reconnects while `portalMode` is set, the AP is
+  shut down, mode returns to `WIFI_STA`, NTP and OTA setup run and the MQTT
+  connection restarts — no reboot needed. `setupWebServer()` is now guarded
+  against double registration and `setupOta()` against double init. Done in
+  `0.18.0`.
+- [x] **Explicit WiFi reconnect logic.** Core auto-reconnect disabled
+  (`WiFi.setAutoReconnect(false)`); own retry loop with exponential backoff
+  (2 s → 30 s, logged to serial), immediate MQTT retry when WiFi returns, and
+  the setup portal is reopened after 5 minutes without WiFi (closes again on
+  reconnect). BOOT short press forces an immediate reconnect. Done in
+  `0.18.0`.
 - [ ] **Signal stale data when MQTT is down.** If the printer connection is
   lost, the display should show a retry/service screen instead of a frozen
   "Printing 42%". *Implemented in 0.13.0 (`MQTT Link` service screen).*
 - [ ] **Handle the `finish` state after the 30 s Finish screen expires.**
   `statusText()` must not fall through to "Preparing" when the print is done.
   *Fixed in 0.13.0: `FINISH` maps to the idle phase, so the clock screen shows.*
-- [ ] **Web UI password discoverability.** Add a physical-access way to see
-  the generated Web password (e.g. serial command `pass`, or show it briefly
-  at boot), since a device with an existing NVS config does not display it.
+- [x] **Web UI password discoverability.** Serial command `pass` prints the
+  Web UI credentials (`admin` / current password) and `pass <new password>`
+  sets a new password (min 8 characters, persisted to NVS, applied
+  immediately). Serial command parsing now preserves case for the password
+  argument. Done in `0.18.0`.
 - [ ] **Validate configuration input:** printer IP format, serial, access code
   (implemented in 0.13.0); still open: escaping control characters in JSON
   output.

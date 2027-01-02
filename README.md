@@ -119,6 +119,8 @@ Connect at `115200` baud (`python3 -m serial.tools.miniterm /dev/ttyACM0 115200`
 | --- | --- |
 | `help` | List commands |
 | `wps` | Start WPS PBC pairing |
+| `pass` | Show the Web UI credentials (`admin` / current password) |
+| `pass <new password>` | Set a new Web UI password (min 8 characters, saved to NVS, applied immediately) |
 | `bl` / `bl status` | Show current backlight state (percent, target, override) |
 | `bl <0-100>` | Temporary brightness override until reboot (for testing the backlight) |
 | `bl auto` | Return backlight to automatic mode |
@@ -127,6 +129,15 @@ Connect at `115200` baud (`python3 -m serial.tools.miniterm /dev/ttyACM0 115200`
 | `demo off` | Stop demo mode and reconnect to the printer |
 
 Demo mode sequence: Ready/clock → Preparing (bed preheat) → Preparing (bed leveling) → Printing 0→45% → Paused → Object detected → Failed (with error code) → Finish (30 s) → Offline → Ready. While active the display shows a `DEMO` suffix and Diagnostics reports the current stage.
+
+## WiFi Recovery
+
+The core's auto-reconnect is disabled; the firmware runs its own watchdog:
+
+- When WiFi is lost, it reconnects with exponential backoff (2 s → 30 s) and logs every attempt (`WiFi lost, reconnecting...`, `WiFi retry`). MQTT reconnects as soon as the network returns.
+- If WiFi stays down for 5 minutes, the setup portal (`A1-MON`) is reopened so the device can be reached and reconfigured; the portal stays active while station retries continue.
+- As soon as the station reconnects, the portal AP is shut down automatically and normal operation (NTP, OTA, printer MQTT) starts without a reboot.
+- The BOOT button short press forces an immediate reconnect attempt when WiFi is lost.
 
 ## Time Zone
 
