@@ -151,14 +151,19 @@ the external spool).
 
 ## P3 — Performance, cleanup, build
 
-- [ ] **Update only changed LVGL widgets.** `updateUi()` runs every 200 ms and
-  rewrites every label/alignment/visibility flag even when nothing changed.
-  Cache the last rendered state and skip unchanged updates to reduce CPU and
-  `String` churn.
+- [x] **Update only changed LVGL widgets.** `updateUi()` runs every 200 ms
+  and used to rewrite every label/alignment/visibility flag and the arc value /
+  color unconditionally; `lv_label_set_text()` always reallocated and
+  invalidated labels, so the whole screen redrew 5×/s and blinking arcs
+  rendered in visible chunks with micro-freezes. Added a render cache
+  (`uiCache`) that pushes only changed texts, arc value/color, layout and
+  visibility to LVGL, and the flush now sends a whole chunk in one SPI
+  transfer with a configurable `TFT_SPI_FREQ` (default 40 MHz). Done in
+  `0.17.1`.
 - [ ] **Replace the `preparingText()` chain** with a static lookup table and
   avoid rebuilding `serviceStatusTitle()` multiple times per frame.
-- [ ] **Drop the redundant `setTempRowVisible(false)` → `true` flip** in the
-  printing branch.
+- [x] **Drop the redundant `setTempRowVisible(false)` → `true` flip** in the
+  printing branch. Removed with the render cache in `0.17.1`.
 - [x] **Pin the build.** Core and library versions are pinned in
   `docs/build.md`, `tools/build.sh` builds with `arduino-cli`, `lv_conf.h` is
   part of the repository.

@@ -44,7 +44,7 @@ The default firmware pin mapping is:
 | SDA / MOSI | GPIO 6 |
 | BL / LED | GPIO 5 (PWM via transistor) |
 
-Adjust the pin definitions near the top of `circle_a1_monitor.ino` if your board is wired differently.
+Adjust the pin definitions near the top of `circle_a1_monitor.ino` if your board is wired differently. The display SPI clock is set by `TFT_SPI_FREQ` (default `40000000`); shorter wires may run stably at 60–80 MHz for faster redraws.
 
 ### Backlight brightness
 

@@ -21,8 +21,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.17.0"
-#define FW_DISPLAY_VERSION "0.17.0"
+#define FW_VERSION "0.17.1"
+#define FW_DISPLAY_VERSION "0.17.1"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -33,6 +33,10 @@
 #define TFT_SCLK 4
 #define TFT_MOSI 6
 #define TFT_BL   5
+
+// SPI clock for the display. 40 MHz is stable on most modules; 60-80 MHz
+// shortens redraw time but may be unreliable on long wires.
+#define TFT_SPI_FREQ 40000000
 
 SPIClass spi(FSPI);
 Adafruit_GC9A01A tft(&spi, TFT_DC, TFT_CS, TFT_RST);
@@ -328,7 +332,12 @@ void flush_cb(lv_display_t *display, const lv_area_t *area, uint8_t *px_map) {
   int32_t w = area->x2 - area->x1 + 1;
   int32_t h = area->y2 - area->y1 + 1;
 
-  tft.drawRGBBitmap(area->x1, area->y1, (uint16_t *)px_map, w, h);
+  // Push the whole chunk in one SPI transfer (fewer per-row overheads than drawRGBBitmap).
+  tft.startWrite();
+  tft.setAddrWindow(area->x1, area->y1, (uint16_t)w, (uint16_t)h);
+  tft.writePixels((uint16_t *)px_map, (uint32_t)w * (uint32_t)h);
+  tft.endWrite();
+
   lv_display_flush_ready(display);
 }
 
@@ -3162,6 +3171,70 @@ void serviceDisplayDuringSetup(uint16_t waitMs) {
   delay(waitMs);
 }
 
+/**********************************************************
+ * UI RENDER CACHE
+ *
+ * Re-applying identical texts/styles to LVGL invalidates
+ * widgets and triggers full redraws; cache the rendered
+ * state and only touch LVGL when a value actually changes.
+ **********************************************************/
+enum UiScreenKind : int8_t {
+  UI_SCREEN_NONE = -1,
+  UI_SCREEN_SERVICE = 0,
+  UI_SCREEN_PORTAL,
+  UI_SCREEN_FINISH,
+  UI_SCREEN_FAILED,
+  UI_SCREEN_PRINTING,
+  UI_SCREEN_CLOCK,
+  UI_SCREEN_PREPARING
+};
+
+struct UiRenderCache {
+  bool initialized = false;
+  int8_t screen = UI_SCREEN_NONE;
+  int16_t arcValue = -1;
+  uint32_t arcColor = 0xFFFFFFFFUL;
+  String status;
+  String center;
+  String preparing;
+  String bottom;
+  String detail;
+  String nozzle;
+  String bed;
+  bool tempsVisible = false;
+};
+
+UiRenderCache uiCache;
+
+void uiInvalidateCache() {
+  uiCache.initialized = false;
+  uiCache.screen = UI_SCREEN_NONE;
+  uiCache.arcValue = -1;
+  uiCache.arcColor = 0xFFFFFFFFUL;
+  uiCache.status = "";
+  uiCache.center = "";
+  uiCache.preparing = "";
+  uiCache.bottom = "";
+  uiCache.detail = "";
+  uiCache.nozzle = "";
+  uiCache.bed = "";
+  uiCache.tempsVisible = false;
+}
+
+void uiSetLabelText(lv_obj_t *label, String &cache, const String &value) {
+  if (uiCache.initialized && cache == value) return;
+
+  cache = value;
+  lv_label_set_text(label, cache.c_str());
+}
+
+void uiSetTempRowVisible(bool visible) {
+  if (uiCache.initialized && uiCache.tempsVisible == visible) return;
+
+  uiCache.tempsVisible = visible;
+  setTempRowVisible(visible);
+}
+
 void showBootMessage(String title, String detail) {
   if (status_label == nullptr) return;
 
@@ -3182,6 +3255,8 @@ void showBootMessage(String title, String detail) {
 
   lv_obj_add_flag(center_label, LV_OBJ_FLAG_HIDDEN);
   lv_obj_clear_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+
+  uiInvalidateCache();
 
   serviceDisplayDuringSetup(5);
 }
@@ -3312,6 +3387,48 @@ void setupLvglUi() {
  * - červená = Object detection / error
  * - šedá    = Offline
  **********************************************************/
+void uiApplyScreen(uint8_t kind) {
+  if (uiCache.initialized && uiCache.screen == (int8_t)kind) return;
+
+  uiCache.screen = (int8_t)kind;
+
+  switch (kind) {
+    case UI_SCREEN_PORTAL:
+      layoutSetupScreen();
+      lv_obj_add_flag(center_label, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_clear_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+      break;
+    case UI_SCREEN_SERVICE:
+    case UI_SCREEN_FAILED:
+      layoutServiceScreen();
+      lv_obj_add_flag(center_label, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_clear_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+      break;
+    case UI_SCREEN_FINISH:
+      layoutFinishScreen();
+      lv_obj_clear_flag(center_label, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_add_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+      break;
+    case UI_SCREEN_PRINTING:
+      layoutPrintingScreen();
+      lv_obj_clear_flag(center_label, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_add_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+      break;
+    case UI_SCREEN_CLOCK:
+      layoutClockScreen();
+      lv_obj_clear_flag(center_label, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_add_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+      break;
+    default:
+      layoutPreparingScreen();
+      lv_obj_add_flag(center_label, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_clear_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+      break;
+  }
+
+  uiSetTempRowVisible(kind == UI_SCREEN_PRINTING);
+}
+
 void updateUi() {
   updateFinishLogic();
 
@@ -3373,110 +3490,85 @@ void updateUi() {
     arcColor = lv_color_hex(0x0A84FF);
   }
 
-  lv_arc_set_value(progress_arc, animatedArcValue(arcValue, smoothArc));
-  lv_obj_set_style_arc_color(progress_arc, arcColor, LV_PART_INDICATOR);
+  int newArcValue = animatedArcValue(arcValue, smoothArc);
+  if (!uiCache.initialized || newArcValue != uiCache.arcValue) {
+    uiCache.arcValue = newArcValue;
+    lv_arc_set_value(progress_arc, newArcValue);
+  }
+
+  uint32_t arcColorKey = lv_color_to_u32(arcColor);
+  if (!uiCache.initialized || arcColorKey != uiCache.arcColor) {
+    uiCache.arcColor = arcColorKey;
+    lv_obj_set_style_arc_color(progress_arc, arcColor, LV_PART_INDICATOR);
+  }
 
   String statusLine = statusText();
   if (demoMode) statusLine += " DEMO";
-  lv_label_set_text(status_label, statusLine.c_str());
-  setTempRowVisible(false);
+  uiSetLabelText(status_label, uiCache.status, statusLine);
+
+  uint8_t screenKind = UI_SCREEN_PREPARING;
+  String centerText = "";
+  String preparingValue = "";
+  String bottomValue = "";
+  String detailValue = "";
+  String nozzleValue = "";
+  String bedValue = "";
 
   if (serviceActive) {
-    if (portalMode) {
-      layoutSetupScreen();
-    } else {
-      layoutServiceScreen();
-    }
-
-    lv_label_set_text(center_label, "");
-    lv_label_set_text(preparing_label, serviceTitle.c_str());
-    lv_label_set_text(bottom_label, serviceStatusDetail().c_str());
-    lv_label_set_text(temps_label, "");
-    lv_label_set_text(detail_label, "");
-
-    lv_obj_add_flag(center_label, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+    screenKind = portalMode ? UI_SCREEN_PORTAL : UI_SCREEN_SERVICE;
+    preparingValue = serviceTitle;
+    bottomValue = serviceStatusDetail();
 
   } else if (finishActive) {
-    layoutFinishScreen();
-
-    lv_label_set_text(center_label, "100%");
-    lv_label_set_text(preparing_label, "");
-    lv_label_set_text(bottom_label, "");
-    lv_label_set_text(temps_label, "");
-    lv_label_set_text(detail_label, "");
-
-    lv_obj_clear_flag(center_label, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+    screenKind = UI_SCREEN_FINISH;
+    centerText = "100%";
 
   } else if (data.status == "failed") {
-    layoutServiceScreen();
-
-    lv_label_set_text(center_label, "");
-    lv_label_set_text(preparing_label, preparingText().c_str());
-    String err = data.printError != 0 ? "Err " + String(data.printError) : "";
-    lv_label_set_text(bottom_label, err.c_str());
-    lv_label_set_text(temps_label, "");
-    lv_label_set_text(detail_label, "");
-
-    lv_obj_add_flag(center_label, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
-
-  } else if (isPrinting()) {
-    layoutPrintingScreen();
-
-    String p = String((int)round(realProgress())) + "%";
-    lv_label_set_text(center_label, p.c_str());
-
-    lv_label_set_text(preparing_label, "");
-    lv_label_set_text(bottom_label, filamentText().c_str());
-
-    String nozzle = isnan(data.nozzleTemp) ? "--°" : String((int)round(data.nozzleTemp)) + "°";
-    String bed = isnan(data.bedTemp) ? "--°" : String((int)round(data.bedTemp)) + "°";
-    lv_label_set_text(nozzle_temp_label, nozzle.c_str());
-    lv_label_set_text(bed_temp_label, bed.c_str());
-    setTempRowVisible(true);
-
-    int screen = nowSec % 9;
-
-    String finish = finishTimeText();
-
-    if (screen < 3 && finish.length() > 0) {
-      lv_label_set_text(detail_label, finish.c_str());
-    } else if (screen < 6 && !isnan(data.currentLayer) && !isnan(data.totalLayers)) {
-      String layer = String((int)data.currentLayer) + " / " + String((int)data.totalLayers);
-      lv_label_set_text(detail_label, layer.c_str());
-    } else {
-      lv_label_set_text(detail_label, "");
+    screenKind = UI_SCREEN_FAILED;
+    preparingValue = preparingText();
+    if (data.printError != 0) {
+      bottomValue = "Err " + String(data.printError);
     }
 
-    lv_obj_clear_flag(center_label, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+  } else if (isPrinting()) {
+    screenKind = UI_SCREEN_PRINTING;
+    centerText = String((int)round(realProgress())) + "%";
+    bottomValue = filamentText();
+    nozzleValue = isnan(data.nozzleTemp) ? "--°" : String((int)round(data.nozzleTemp)) + "°";
+    bedValue = isnan(data.bedTemp) ? "--°" : String((int)round(data.bedTemp)) + "°";
+
+    int slide = nowSec % 9;
+    String finish = finishTimeText();
+
+    if (slide < 3 && finish.length() > 0) {
+      detailValue = finish;
+    } else if (slide < 6 && !isnan(data.currentLayer) && !isnan(data.totalLayers)) {
+      detailValue = String((int)data.currentLayer) + " / " + String((int)data.totalLayers);
+    }
 
   } else if (isIdleOrOffline()) {
-    layoutClockScreen();
-
-    lv_label_set_text(center_label, currentTimeText().c_str());
-    lv_label_set_text(preparing_label, "");
-    lv_label_set_text(bottom_label, currentDateText().c_str());
-    lv_label_set_text(temps_label, "");
-    lv_label_set_text(detail_label, "");
-
-    lv_obj_clear_flag(center_label, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+    screenKind = UI_SCREEN_CLOCK;
+    centerText = currentTimeText();
+    bottomValue = currentDateText();
 
   } else {
-    layoutPreparingScreen();
-
-    lv_label_set_text(center_label, "");
-    lv_label_set_text(preparing_label, preparingText().c_str());
-    lv_label_set_text(bottom_label, "");
-    lv_label_set_text(temps_label, "");
-    lv_label_set_text(detail_label, "");
-
-    lv_obj_add_flag(center_label, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_clear_flag(preparing_label, LV_OBJ_FLAG_HIDDEN);
+    screenKind = UI_SCREEN_PREPARING;
+    preparingValue = preparingText();
   }
+
+  uiApplyScreen(screenKind);
+
+  uiSetLabelText(center_label, uiCache.center, centerText);
+  uiSetLabelText(preparing_label, uiCache.preparing, preparingValue);
+  uiSetLabelText(bottom_label, uiCache.bottom, bottomValue);
+  uiSetLabelText(detail_label, uiCache.detail, detailValue);
+
+  if (screenKind == UI_SCREEN_PRINTING) {
+    uiSetLabelText(nozzle_temp_label, uiCache.nozzle, nozzleValue);
+    uiSetLabelText(bed_temp_label, uiCache.bed, bedValue);
+  }
+
+  uiCache.initialized = true;
 }
 
 /**********************************************************
@@ -3541,7 +3633,7 @@ void setupOta() {
 void setupDisplay() {
   spi.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
 
-  tft.begin();
+  tft.begin(TFT_SPI_FREQ);
   tft.setRotation(0);
   tft.fillScreen(GC9A01A_BLACK);
   backlightInit();
