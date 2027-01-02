@@ -128,6 +128,11 @@ the external spool).
     filtered suggestions down to that single entry (only UTC+1 was
     selectable); now focus selects the text and shows the full scrollable list,
     filtering only while typing.
+  - `0.18.1` fix: inlining the 8.6 KB JSON into the HTML page made
+    `String::replace` fail under heap pressure with WiFi+TLS active (the page
+    kept the `%TZ_OPTIONS_JSON%` literal, breaking the whole script and hiding
+    the picker). The list is now streamed from `/tz-options` (chunked, small
+    allocations) and fetched by the page on load.
   - Done in `0.15.0`.
 - [x] **Exit portal mode when WiFi comes back.** `serviceWifi()` in `loop()`
   watches the station: when it reconnects while `portalMode` is set, the AP is

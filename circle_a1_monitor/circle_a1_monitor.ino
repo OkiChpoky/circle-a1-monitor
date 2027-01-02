@@ -21,8 +21,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.18.0"
-#define FW_DISPLAY_VERSION "0.18.0"
+#define FW_VERSION "0.18.1"
+#define FW_DISPLAY_VERSION "0.18.1"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -1191,26 +1191,37 @@ String posixTzForName(String name) {
   return "";
 }
 
-String tzOptionsJson() {
-  String out;
-  out.reserve(tzOptionCount * 200);
-  out += '[';
+void handleTzOptions() {
+  if (!requireWebAccess(true)) return;
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+
+  String chunk;
+  chunk.reserve(1024);
+  chunk += '[';
 
   for (size_t i = 0; i < tzOptionCount; i++) {
-    if (i > 0) out += ',';
-    out += "{\"label\":\"";
-    out += jsonEscape(String(tzOptions[i].label));
-    out += "\",\"region\":\"";
-    out += jsonEscape(String(tzOptions[i].region));
-    out += "\",\"keywords\":\"";
-    out += jsonEscape(String(tzOptions[i].keywords));
-    out += "\",\"posix\":\"";
-    out += jsonEscape(String(tzOptions[i].posix));
-    out += "\"}";
+    if (i > 0) chunk += ',';
+    chunk += "{\"label\":\"";
+    chunk += jsonEscape(String(tzOptions[i].label));
+    chunk += "\",\"region\":\"";
+    chunk += jsonEscape(String(tzOptions[i].region));
+    chunk += "\",\"keywords\":\"";
+    chunk += jsonEscape(String(tzOptions[i].keywords));
+    chunk += "\",\"posix\":\"";
+    chunk += jsonEscape(String(tzOptions[i].posix));
+    chunk += "\"}";
+
+    if (chunk.length() >= 768) {
+      server.sendContent(chunk);
+      chunk = "";
+    }
   }
 
-  out += ']';
-  return out;
+  chunk += ']';
+  server.sendContent(chunk);
+  server.sendContent("");
 }
 
 void normalizeTimeZoneConfig() {
@@ -1387,7 +1398,17 @@ function togglePassword(id,button){
 }
 
 
-const tzOptions=%TZ_OPTIONS_JSON%;
+let tzOptions=[];
+let tzLoaded=false;
+
+async function loadTimeZones(){
+  try{
+    const res=await fetch('/tz-options?csrf='+encodeURIComponent(CSRF));
+    if(!res.ok) return;
+    tzOptions=await res.json();
+    tzLoaded=true;
+  }catch(e){}
+}
 
 function setTimeZone(option){
   const name=document.getElementById('tz_name');
@@ -1433,19 +1454,24 @@ function renderTimeZoneSuggestions(query){
 function setupTimeZoneAutocomplete(){
   const input=document.getElementById('tz_name');
   const posix=document.getElementById('tz_posix');
-  const selected=tzOptions.find(o=>o.label===input.value);
 
-  if(selected){
-    posix.readOnly=selected.label!=='Custom';
-    if(selected.label!=='Custom'){
-      posix.value=selected.posix;
+  const applySelected=()=>{
+    const selected=tzOptions.find(o=>o.label===input.value);
+    if(selected){
+      posix.readOnly=selected.label!=='Custom';
+      if(selected.label!=='Custom'){
+        posix.value=selected.posix;
+      }
+    }else{
+      posix.readOnly=false;
     }
-  }else{
-    posix.readOnly=false;
-  }
+  };
 
-  input.addEventListener('focus',()=>{
+  loadTimeZones().then(applySelected);
+
+  input.addEventListener('focus',async ()=>{
     input.select();
+    if(!tzLoaded) await loadTimeZones();
     renderTimeZoneSuggestions('');
   });
   input.addEventListener('input',()=>renderTimeZoneSuggestions());
@@ -1544,7 +1570,6 @@ window.addEventListener('load',setupTimeZoneAutocomplete);
   page.replace("%PRN_SERIAL%", htmlEscape(cfg.printerSerial));
   page.replace("%TZ_NAME%", htmlEscape(cfg.tzName));
   page.replace("%TZ_POSIX%", htmlEscape(cfg.tzPosix));
-  page.replace("%TZ_OPTIONS_JSON%", tzOptionsJson());
   page.replace("%BRIGHT_PCT%", String(cfg.brightness));
   page.replace("%DIM_PCT%", String(cfg.dimBrightness));
   page.replace("%DIM_SEC%", String(cfg.dimTimeoutSec));
@@ -1890,6 +1915,7 @@ void setupWebServer() {
   server.on("/save", HTTP_POST, handleSave);
   server.on("/diagnostics", handleDiagnostics);
   server.on("/wifi-scan", handleWifiScan);
+  server.on("/tz-options", handleTzOptions);
   server.on("/restart", HTTP_POST, handleRestart);
   server.on("/factory-reset", HTTP_GET, handleFactoryReset);
   server.on("/factory-reset-confirm", HTTP_POST, handleFactoryResetConfirm);
