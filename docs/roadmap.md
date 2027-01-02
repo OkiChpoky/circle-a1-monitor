@@ -196,5 +196,10 @@ the external spool).
   works).
 - [ ] Stage-table mapping for other Bambu models if support is ever extended.
 - [ ] HTTPS/WSS or local TLS for the web UI (currently plain HTTP Basic auth).
+- [ ] Further blink/animation smoothness (deferred). `0.17.1` removed the 5 Hz
+  full redraws, but toggling the arc colour still invalidates the whole 210×210
+  arc area (~20–30 ms of LVGL render + 40 MHz SPI once per second). Options:
+  raise `TFT_SPI_FREQ` to 60–80 MHz (short wires in the enclosure), use a
+  larger draw buffer, or draw the blink with a smaller/layered element.
 - [ ] Configurable night-mode window (currently fixed 22:00–07:00) and optional
   per-state brightness if the fixed levels are not enough.
