@@ -121,6 +121,11 @@ Connect at `115200` baud (`python3 -m serial.tools.miniterm /dev/ttyACM0 115200`
 | `wps` | Start WPS PBC pairing |
 | `pass` | Show the Web UI credentials (`admin` / current password) |
 | `pass <new password>` | Set a new Web UI password (min 8 characters, saved to NVS, applied immediately) |
+| `tz` | Show the current time zone, POSIX string and local time |
+| `tz list [filter]` | List matching time zones with indices (e.g. `tz list moscow`) |
+| `tz <number>` | Set the time zone by list index (applied immediately, saved to NVS) |
+| `tz <name\|IANA\|keyword>` | Set by exact label / IANA name or a unique keyword/city (e.g. `tz Europe/Moscow`, `tz moscow`) |
+| `tz posix <string>` | Set a custom POSIX TZ string (`Custom`) |
 | `bl` / `bl status` | Show current backlight state (percent, target, override) |
 | `bl <0-100>` | Temporary brightness override until reboot (for testing the backlight) |
 | `bl auto` | Return backlight to automatic mode |

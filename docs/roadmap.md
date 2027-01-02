@@ -133,7 +133,9 @@ the external spool).
     kept the `%TZ_OPTIONS_JSON%` literal, breaking the whole script and hiding
     the picker). The list is now streamed from `/tz-options` (chunked, small
     allocations) and fetched by the page on load.
-  - Done in `0.15.0`.
+  - Done in `0.15.0`; serial command `tz` (show / `tz list [filter]` /
+    `tz <index|name|IANA|keyword>` / `tz posix <string>`) added in `0.19.0`:
+    applies immediately via NTP and persists to NVS.
 - [x] **Exit portal mode when WiFi comes back.** `serviceWifi()` in `loop()`
   watches the station: when it reconnects while `portalMode` is set, the AP is
   shut down, mode returns to `WIFI_STA`, NTP and OTA setup run and the MQTT
@@ -146,12 +148,11 @@ the external spool).
   the setup portal is reopened after 5 minutes without WiFi (closes again on
   reconnect). BOOT short press forces an immediate reconnect. Done in
   `0.18.0`.
-- [ ] **Signal stale data when MQTT is down.** If the printer connection is
-  lost, the display should show a retry/service screen instead of a frozen
-  "Printing 42%". *Implemented in 0.13.0 (`MQTT Link` service screen).*
-- [ ] **Handle the `finish` state after the 30 s Finish screen expires.**
-  `statusText()` must not fall through to "Preparing" when the print is done.
-  *Fixed in 0.13.0: `FINISH` maps to the idle phase, so the clock screen shows.*
+- [x] **Signal stale data when MQTT is down.** Lost printer connection shows a
+  retry/service screen (`MQTT Link`) instead of frozen "Printing 42%". Done in
+  `0.13.0`.
+- [x] **Handle the `finish` state after the 30 s Finish screen expires.**
+  `FINISH` maps to the idle phase, so the clock screen shows. Done in `0.13.0`.
 - [x] **Web UI password discoverability.** Serial command `pass` prints the
   Web UI credentials (`admin` / current password) and `pass <new password>`
   sets a new password (min 8 characters, persisted to NVS, applied

@@ -21,8 +21,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.18.1"
-#define FW_DISPLAY_VERSION "0.18.1"
+#define FW_VERSION "0.19.0"
+#define FW_DISPLAY_VERSION "0.19.0"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -322,6 +322,11 @@ void mqttDisconnect();
 void serviceDemo();
 void serviceWifi();
 void exitPortalMode();
+void printTzStatus();
+void printTzList(String query);
+void setTimezoneFromSerial(String arg);
+void setCustomPosix(String posix);
+void setupTime();
 void startDemo();
 void stopDemo();
 void demoAdvance();
@@ -609,8 +614,22 @@ void handleSerialCommands() {
         stopDemo();
       } else if (cmd == "demo next") {
         demoAdvance();
+      } else if (cmd == "tz") {
+        printTzStatus();
+      } else if (cmd == "tz list" || cmd.startsWith("tz list ")) {
+        String filter = command.length() > 7 ? command.substring(7) : String("");
+        filter.trim();
+        printTzList(filter);
+      } else if (cmd.startsWith("tz posix ")) {
+        String posix = command.substring(9);
+        posix.trim();
+        setCustomPosix(posix);
+      } else if (cmd.startsWith("tz ")) {
+        String arg = command.substring(3);
+        arg.trim();
+        setTimezoneFromSerial(arg);
       } else if (cmd == "help") {
-        Serial.println("Serial commands: wps, pass [new], bl [0-100|status|auto], demo [on|off|next], help");
+        Serial.println("Serial commands: wps, pass [new], tz [list|index|name|posix], bl [0-100|status|auto], demo [on|off|next], help");
       } else if (cmd.length() > 0) {
         Serial.println("Unknown command. Try: help");
       }
@@ -1252,6 +1271,207 @@ void normalizeTimeZoneConfig() {
   if (cfg.tzPosix.isEmpty()) {
     cfg.tzName = defaultTzName;
     cfg.tzPosix = defaultTzPosix;
+  }
+}
+
+/**********************************************************
+ * TIME ZONE SERIAL COMMANDS
+ *
+ * tz                              show current zone
+ * tz list [filter]                numbered list of zones
+ * tz <index>                      set by list index
+ * tz <name|IANA|keyword>          set by exact match or unique search
+ * tz posix <POSIX string>         set Custom POSIX TZ
+ **********************************************************/
+bool tzMatchesQuery(size_t index, const String &queryLower) {
+  String text = String(tzOptions[index].label) + " " + tzOptions[index].region + " " + tzOptions[index].keywords + " " + tzOptions[index].posix;
+  text.toLowerCase();
+  return text.indexOf(queryLower) >= 0;
+}
+
+void printTzOption(size_t index) {
+  Serial.print(index + 1);
+  Serial.print(". ");
+  Serial.print(tzOptions[index].label);
+  Serial.print(" [");
+  Serial.print(tzOptions[index].posix);
+  Serial.println("]");
+}
+
+void printTzStatus() {
+  Serial.print("Time zone: ");
+  Serial.print(cfg.tzName);
+  Serial.print(" [");
+  Serial.print(cfg.tzPosix);
+  Serial.print("]");
+
+  time_t now = time(nullptr);
+  if (now > 100000) {
+    struct tm* t = localtime(&now);
+    char buffer[24];
+    snprintf(buffer, sizeof(buffer), ", local time %02d:%02d", t->tm_hour, t->tm_min);
+    Serial.print(buffer);
+  }
+
+  Serial.println();
+  Serial.println("Usage: tz list [filter] | tz <index|name|IANA|keyword> | tz posix <POSIX>");
+}
+
+void printTzList(String query) {
+  String q = query;
+  q.trim();
+  q.toLowerCase();
+
+  size_t shown = 0;
+  for (size_t i = 0; i < tzOptionCount; i++) {
+    if (q.length() > 0 && !tzMatchesQuery(i, q)) continue;
+    printTzOption(i);
+    shown++;
+  }
+
+  if (shown == 0) {
+    Serial.println("No matching time zones");
+  } else {
+    Serial.print(shown);
+    Serial.println(" time zones (apply with: tz <number>)");
+  }
+}
+
+void applyTzLabel(String label) {
+  cfg.tzName = label;
+  normalizeTimeZoneConfig();
+  saveConfig();
+  setupTime();
+  uiDirty = true;
+
+  Serial.print("Time zone set: ");
+  Serial.print(cfg.tzName);
+  Serial.print(" [");
+  Serial.print(cfg.tzPosix);
+  Serial.println("]");
+}
+
+void setCustomPosix(String posix) {
+  if (posix.length() == 0 || posix.length() > 64) {
+    Serial.println("POSIX TZ must be 1-64 characters");
+    return;
+  }
+
+  for (size_t i = 0; i < posix.length(); i++) {
+    char c = posix[i];
+    bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '+' || c == '-' || c == ':' || c == ',' || c == '.' || c == '<' ||
+              c == '>' || c == '/';
+    if (!ok) {
+      Serial.println("Invalid character in POSIX TZ");
+      return;
+    }
+  }
+
+  cfg.tzName = "Custom";
+  cfg.tzPosix = posix;
+  saveConfig();
+  setupTime();
+  uiDirty = true;
+
+  Serial.print("Time zone set: Custom [");
+  Serial.print(cfg.tzPosix);
+  Serial.println("]");
+}
+
+void setTimezoneFromSerial(String arg) {
+  arg.trim();
+  if (arg.length() == 0) {
+    printTzStatus();
+    return;
+  }
+
+  String lowerArg = arg;
+  lowerArg.toLowerCase();
+
+  bool digitsOnly = true;
+  for (size_t i = 0; i < arg.length(); i++) {
+    if (arg[i] < '0' || arg[i] > '9') digitsOnly = false;
+  }
+
+  if (digitsOnly) {
+    int idx = arg.toInt();
+    if (idx < 1 || idx > (int)tzOptionCount) {
+      Serial.print("Index out of range 1-");
+      Serial.println(tzOptionCount);
+      return;
+    }
+
+    size_t i = (size_t)idx - 1;
+    if (strcmp(tzOptions[i].label, "Custom") == 0) {
+      Serial.println("Custom: use 'tz posix <POSIX>'");
+      return;
+    }
+
+    applyTzLabel(String(tzOptions[i].label));
+    return;
+  }
+
+  // Exact label or alias (IANA name, legacy label), case-insensitive.
+  for (size_t i = 0; i < tzOptionCount; i++) {
+    String lowerLabel = String(tzOptions[i].label);
+    lowerLabel.toLowerCase();
+    if (lowerLabel == lowerArg) {
+      if (strcmp(tzOptions[i].label, "Custom") == 0) {
+        Serial.println("Custom: use 'tz posix <POSIX>'");
+        return;
+      }
+      applyTzLabel(String(tzOptions[i].label));
+      return;
+    }
+  }
+
+  for (size_t i = 0; i < tzAliasCount; i++) {
+    String aliasFrom = String(tzAliases[i].from);
+    aliasFrom.toLowerCase();
+    if (aliasFrom == lowerArg) {
+      applyTzLabel(String(tzAliases[i].to));
+      return;
+    }
+  }
+
+  // Unique keyword/city search.
+  size_t matches = 0;
+  size_t lastMatch = 0;
+  for (size_t i = 0; i < tzOptionCount; i++) {
+    if (strcmp(tzOptions[i].label, "Custom") == 0) continue;
+    if (tzMatchesQuery(i, lowerArg)) {
+      matches++;
+      lastMatch = i;
+    }
+  }
+
+  if (matches == 1) {
+    applyTzLabel(String(tzOptions[lastMatch].label));
+    return;
+  }
+
+  if (matches == 0) {
+    Serial.println("Time zone not found. Use: tz list [filter]");
+    return;
+  }
+
+  Serial.print(matches);
+  Serial.println(" matches, refine or use index:");
+
+  size_t shown = 0;
+  for (size_t i = 0; i < tzOptionCount && shown < 10; i++) {
+    if (strcmp(tzOptions[i].label, "Custom") == 0) continue;
+    if (tzMatchesQuery(i, lowerArg)) {
+      printTzOption(i);
+      shown++;
+    }
+  }
+
+  if (matches > shown) {
+    Serial.print("... ");
+    Serial.print(matches - shown);
+    Serial.println(" more (use: tz list <filter>)");
   }
 }
 
