@@ -96,9 +96,41 @@ If your router supports WPS Push Button Configuration (2.4 GHz), the WiFi creden
 
 **Automatic WPS on first start:** when no WiFi is configured (first boot or after factory reset), the device automatically starts a 2-minute WPS window and shows `WPS Setup` with a countdown (`WPS 120s`, `WPS Setup`, `Press router WPS button`) on the display. There is no input on the display, so nothing needs to be pressed on the device — just press the WPS button on your router within 2 minutes. On success the device saves the SSID and password, shows `WPS Connected` and restarts. If the window expires, the setup access point starts as usual.
 
-**Manual WPS:** from the configuration page (setup portal or main page) click **Connect using WPS (PBC)**, or send `wps` over the serial console (`115200` baud). Then press the WPS button on your router within 2 minutes. On failure or timeout the device restarts back into the setup portal (or reconnects to the previous network).
+**Manual WPS:** from the configuration page (setup portal or main page) click **Connect using WPS (PBC)**, double-press the **BOOT** button on the board, or send `wps` over the serial console (`115200` baud). Then press the WPS button on your router within 2 minutes. On failure or timeout the device restarts back into the setup portal (or reconnects to the previous network).
 
 Note: the setup access point is shut down while WPS is running. Routers with WPS disabled are not supported by this method.
+
+## BOOT Button (ESP32-C3 SuperMini, GPIO9)
+
+The board has two buttons: `RST` (EN pin — hardware reset only, not readable by firmware) and `BOOT` (GPIO9, active-low; holding it while powering up enters the ROM download mode, which is normal for flashing).
+
+| Action | Behaviour |
+| --- | --- |
+| Short press | Context action: start WPS in the setup portal / first boot; reconnect WiFi when WiFi is lost; reconnect MQTT immediately on printer service screens; otherwise wake the display to full brightness |
+| Double press | Manual WPS pairing (2.4 GHz) |
+| Long press (3 s) | Restart the device |
+| Very long press (8 s) | Factory reset confirmation: the display asks `Factory Reset` / `Press button to confirm`; short press within 10 s confirms, another long press cancels |
+
+## Serial Console
+
+Connect at `115200` baud (`python3 -m serial.tools.miniterm /dev/ttyACM0 115200`). Commands:
+
+| Command | Description |
+| --- | --- |
+| `help` | List commands |
+| `wps` | Start WPS PBC pairing |
+| `bl` / `bl status` | Show current backlight state (percent, target, override) |
+| `bl <0-100>` | Temporary brightness override until reboot (for testing the backlight) |
+| `bl auto` | Return backlight to automatic mode |
+| `demo on` | Start demo mode: simulated printer data cycling through all screens (in-memory only, MQTT is disconnected while active) |
+| `demo next` | Jump to the next demo screen |
+| `demo off` | Stop demo mode and reconnect to the printer |
+
+Demo mode sequence: Ready/clock → Preparing (bed preheat) → Preparing (bed leveling) → Printing 0→45% → Paused → Object detected → Failed (with error code) → Finish (30 s) → Offline → Ready. While active the display shows a `DEMO` suffix and Diagnostics reports the current stage.
+
+## Time Zone
+
+The time zone list is generated from a single table in the firmware and covers all common offsets, with separate entries where DST rules differ (e.g. Egypt DST, South Africa no DST, Mexico no DST, Azores DST, Queensland no DST, Darwin no DST). Search matches country, city, region and POSIX string. Choosing `Custom` allows editing the POSIX TZ string manually.
 
 ## Printer Connection
 

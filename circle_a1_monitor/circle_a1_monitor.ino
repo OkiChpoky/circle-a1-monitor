@@ -21,8 +21,8 @@
 /**********************************************************
  * FIRMWARE VERSION
  **********************************************************/
-#define FW_VERSION "0.14.1"
-#define FW_DISPLAY_VERSION "0.14.1"
+#define FW_VERSION "0.17.0"
+#define FW_DISPLAY_VERSION "0.17.0"
 
 /**********************************************************
  * DISPLAY PIN CONFIGURATION
@@ -163,6 +163,52 @@ String blLastStateKey = "";
 int blOverridePct = -1;
 
 /**********************************************************
+ * BOOT BUTTON (ESP32-C3 SuperMini: GPIO9, active low)
+ *
+ * Short press: context action (WPS in the setup portal,
+ * WiFi/MQTT reconnect on service screens, otherwise wake
+ * the display). Double press: manual WPS. Long press (3 s):
+ * restart. Very long press (8 s): factory reset with an
+ * on-screen confirmation (short press within 10 s).
+ **********************************************************/
+#define BTN_BOOT_PIN 9
+const unsigned long btnDebounceMs = 40;
+const unsigned long btnDoubleClickMs = 450;
+const unsigned long btnLongPressMs = 3000;
+const unsigned long btnVeryLongPressMs = 8000;
+const unsigned long btnConfirmTimeoutMs = 10000;
+
+bool btnRawPressed = false;
+bool btnPressed = false;
+unsigned long btnRawChangedMs = 0;
+unsigned long btnPressStartMs = 0;
+unsigned long btnLastReleaseMs = 0;
+uint8_t btnClickCount = 0;
+
+bool factoryConfirmPending = false;
+unsigned long factoryConfirmDeadlineMs = 0;
+
+/**********************************************************
+ * SERIAL DEMO MODE
+ *
+ * In-memory only (not stored in NVS): simulates printer
+ * data and cycles through every screen. Controlled from
+ * the serial console: demo on | demo off | demo next.
+ **********************************************************/
+bool demoMode = false;
+uint8_t demoStage = 0;
+unsigned long demoStageStartMs = 0;
+
+const uint8_t demoStageCount = 9;
+const char* const demoStageNames[] = {
+  "Ready", "Preparing: bed preheat", "Preparing: bed leveling", "Printing",
+  "Paused", "Object detection", "Failed", "Finish", "Offline"
+};
+const unsigned long demoStageDurations[] = {
+  8000, 6000, 6000, 30000, 8000, 8000, 8000, 30000, 6000
+};
+
+/**********************************************************
  * WEB UI AUTH / CSRF HELPERS
  **********************************************************/
 const char* webAuthUser = "admin";
@@ -248,6 +294,14 @@ uint8_t backlightTargetPercent(unsigned long now);
 bool nightModeActive();
 String backlightStatusText();
 void printBacklightStatus();
+void serviceButton();
+void clearStoredConfig();
+void mqttDisconnect();
+void serviceDemo();
+void startDemo();
+void stopDemo();
+void demoAdvance();
+void printDemoStatus();
 
 /**********************************************************
  * TIME HELPER
@@ -496,8 +550,16 @@ void handleSerialCommands() {
             Serial.println("Usage: bl [0-100|status|auto]");
           }
         }
+      } else if (command == "demo") {
+        printDemoStatus();
+      } else if (command == "demo on") {
+        startDemo();
+      } else if (command == "demo off") {
+        stopDemo();
+      } else if (command == "demo next") {
+        demoAdvance();
       } else if (command == "help") {
-        Serial.println("Serial commands: wps, bl [0-100|status|auto], help");
+        Serial.println("Serial commands: wps, bl [0-100|status|auto], demo [on|off|next], help");
       } else if (command.length() > 0) {
         Serial.println("Unknown command. Try: help");
       }
@@ -506,6 +568,365 @@ void handleSerialCommands() {
     } else if (command.length() < 32) {
       command += c;
     }
+  }
+}
+
+/**********************************************************
+ * SERIAL DEMO MODE
+ **********************************************************/
+void resetPrinterDataForDemo() {
+  data.phase = "";
+  data.status = "";
+  data.filament = "";
+  data.finishTime = "";
+  data.progress = NAN;
+  data.nozzleTemp = NAN;
+  data.bedTemp = NAN;
+  data.currentLayer = NAN;
+  data.totalLayers = NAN;
+  data.printError = 0;
+}
+
+String demoFinishTime(unsigned long minutesAhead) {
+  time_t now = time(nullptr);
+  if (now < 100000) return "";
+
+  now += (time_t)minutesAhead * 60;
+  struct tm* t = localtime(&now);
+
+  char buffer[8];
+  snprintf(buffer, sizeof(buffer), "%02d:%02d", t->tm_hour, t->tm_min);
+  return String(buffer);
+}
+
+void demoApplyStage() {
+  unsigned long elapsed = millis() - demoStageStartMs;
+
+  switch (demoStage) {
+    case 0:  // Ready / clock
+      resetPrinterDataForDemo();
+      data.status = "idle";
+      data.phase = "idle";
+      data.filament = "PLA Basic";
+      break;
+
+    case 1:  // Preparing: bed preheating
+      resetPrinterDataForDemo();
+      data.status = "prepare";
+      data.phase = "heatbed_preheating";
+      data.filament = "PLA Basic";
+      data.nozzleTemp = 160.0f;
+      data.bedTemp = 25.0f + 35.0f * (float)elapsed / (float)demoStageDurations[1];
+      break;
+
+    case 2:  // Preparing: bed leveling
+      resetPrinterDataForDemo();
+      data.status = "prepare";
+      data.phase = "auto_bed_leveling";
+      data.filament = "PLA Basic";
+      data.nozzleTemp = 210.0f;
+      data.bedTemp = 60.0f;
+      break;
+
+    case 3: {  // Printing 0 -> 45%
+      resetPrinterDataForDemo();
+      data.status = "running";
+      data.phase = "printing";
+      data.filament = "PLA Basic";
+      data.progress = 45.0f * (float)elapsed / (float)demoStageDurations[3];
+      if (data.progress > 45.0f) data.progress = 45.0f;
+      data.nozzleTemp = 245.0f;
+      data.bedTemp = 60.0f;
+      data.totalLayers = 120.0f;
+      data.currentLayer = 1.0f + 53.0f * data.progress / 45.0f;
+      unsigned long minutesAhead = 30UL - 29UL * elapsed / demoStageDurations[3];
+      data.finishTime = demoFinishTime(minutesAhead);
+      break;
+    }
+
+    case 4:  // Paused
+      resetPrinterDataForDemo();
+      data.status = "pause";
+      data.phase = "printing";
+      data.filament = "PLA Basic";
+      data.progress = 45.0f;
+      data.nozzleTemp = 245.0f;
+      data.bedTemp = 60.0f;
+      data.totalLayers = 120.0f;
+      data.currentLayer = 54.0f;
+      data.finishTime = demoFinishTime(20);
+      break;
+
+    case 5:  // Object detection
+      resetPrinterDataForDemo();
+      data.status = "pause";
+      data.phase = "heatbed_surface_foreign_object_detection";
+      data.filament = "PLA Basic";
+      data.progress = 48.0f;
+      data.nozzleTemp = 245.0f;
+      data.bedTemp = 60.0f;
+      data.totalLayers = 120.0f;
+      data.currentLayer = 58.0f;
+      data.finishTime = demoFinishTime(18);
+      break;
+
+    case 6:  // Failed
+      resetPrinterDataForDemo();
+      data.status = "failed";
+      data.phase = "printing";
+      data.filament = "PLA Basic";
+      data.progress = 52.0f;
+      data.nozzleTemp = 245.0f;
+      data.bedTemp = 60.0f;
+      data.totalLayers = 120.0f;
+      data.currentLayer = 62.0f;
+      data.printError = 50348044;
+      break;
+
+    case 7:  // Finish
+      resetPrinterDataForDemo();
+      data.status = "finish";
+      data.phase = "idle";
+      data.filament = "PLA Basic";
+      data.progress = 100.0f;
+      data.nozzleTemp = 190.0f;
+      data.bedTemp = 45.0f;
+      data.totalLayers = 120.0f;
+      data.currentLayer = 120.0f;
+      break;
+
+    case 8:  // Offline
+      resetPrinterDataForDemo();
+      data.status = "offline";
+      data.phase = "offline";
+      break;
+  }
+
+  printerDataSeen = true;
+  uiDirty = true;
+}
+
+void demoSetStage(uint8_t stage) {
+  demoStage = (uint8_t)(stage % demoStageCount);
+  demoStageStartMs = millis();
+  demoApplyStage();
+
+  Serial.print("Demo stage ");
+  Serial.print((int)demoStage + 1);
+  Serial.print("/");
+  Serial.print(demoStageCount);
+  Serial.print(": ");
+  Serial.println(demoStageNames[demoStage]);
+}
+
+void demoAdvance() {
+  if (!demoMode) {
+    Serial.println("Demo mode is off. Send 'demo on' first.");
+    return;
+  }
+
+  demoSetStage((uint8_t)(demoStage + 1));
+}
+
+void startDemo() {
+  if (demoMode) {
+    printDemoStatus();
+    return;
+  }
+
+  demoMode = true;
+  mqttDisconnect();
+  finishDisplayUntilMs = 0;
+  finishSeen = false;
+  printWasActive = false;
+
+  Serial.println("Demo mode ON (serial: demo next / demo off)");
+  demoSetStage(0);
+}
+
+void stopDemo() {
+  if (!demoMode) {
+    Serial.println("Demo mode is already off");
+    return;
+  }
+
+  demoMode = false;
+  resetPrinterDataForDemo();
+  printerDataSeen = false;
+  finishDisplayUntilMs = 0;
+  finishSeen = false;
+  printWasActive = false;
+  mqttAttemptCount = 0;
+  mqttRetryDelayMs = 0;
+  mqttLastAttemptMs = 0;
+  uiDirty = true;
+
+  Serial.println("Demo mode OFF");
+}
+
+void printDemoStatus() {
+  if (!demoMode) {
+    Serial.println("Demo mode is off. Usage: demo on | demo off | demo next");
+    return;
+  }
+
+  Serial.print("Demo mode ON, stage ");
+  Serial.print((int)demoStage + 1);
+  Serial.print("/");
+  Serial.print(demoStageCount);
+  Serial.print(": ");
+  Serial.println(demoStageNames[demoStage]);
+}
+
+void serviceDemo() {
+  if (!demoMode) return;
+
+  unsigned long elapsed = millis() - demoStageStartMs;
+  if (elapsed >= demoStageDurations[demoStage]) {
+    demoSetStage((uint8_t)(demoStage + 1));
+    return;
+  }
+
+  // Stages with live values: preheat ramp and printing progress.
+  if (demoStage == 1 || demoStage == 3) {
+    demoApplyStage();
+  }
+}
+
+/**********************************************************
+ * BOOT BUTTON ACTIONS
+ **********************************************************/
+void clearStoredConfig() {
+  prefs.begin("cbm", false);
+  prefs.clear();
+  prefs.end();
+}
+
+void resetDeviceWithFactoryDefaults() {
+  clearStoredConfig();
+  Serial.println("Factory reset done, restarting...");
+  delay(150);
+  ESP.restart();
+}
+
+void startFactoryResetConfirm() {
+  factoryConfirmPending = true;
+  factoryConfirmDeadlineMs = millis() + btnConfirmTimeoutMs;
+  uiDirty = true;
+
+  Serial.println("Factory reset requested: short press to confirm, long press to cancel");
+}
+
+void requestMqttReconnectNow() {
+  mqttAttemptCount = 0;
+  mqttRetryDelayMs = 0;
+  mqttLastAttemptMs = 0;
+  mqttDisconnect();
+  uiDirty = true;
+}
+
+void handleBootSingleClick() {
+  if (wpsActive) {
+    Serial.println("Button: WPS already running");
+    return;
+  }
+
+  if (portalMode || cfg.wifiSsid.isEmpty()) {
+    Serial.println("Button: starting WPS");
+    startWps();
+    uiDirty = true;
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Button: WiFi reconnect");
+    WiFi.reconnect();
+    uiDirty = true;
+    return;
+  }
+
+  if (!demoMode && printerConfigured() && !mqttConnected) {
+    Serial.println("Button: MQTT reconnect now");
+    requestMqttReconnectNow();
+    return;
+  }
+
+  Serial.println("Button: wake display");
+  blLastActivityMs = millis();
+}
+
+void handleBootDoubleClick() {
+  if (wpsActive) {
+    Serial.println("Button: WPS already running");
+    return;
+  }
+
+  Serial.println("Button: starting WPS");
+  startWps();
+  uiDirty = true;
+}
+
+void handleBootRelease(unsigned long now, unsigned long heldMs) {
+  if (factoryConfirmPending) {
+    if (heldMs >= btnLongPressMs) {
+      factoryConfirmPending = false;
+      uiDirty = true;
+      Serial.println("Factory reset cancelled");
+    } else {
+      resetDeviceWithFactoryDefaults();
+    }
+    return;
+  }
+
+  if (heldMs >= btnVeryLongPressMs) {
+    startFactoryResetConfirm();
+    return;
+  }
+
+  if (heldMs >= btnLongPressMs) {
+    Serial.println("Button: restart");
+    delay(100);
+    ESP.restart();
+    return;
+  }
+
+  if (btnClickCount == 0) {
+    btnClickCount = 1;
+    btnLastReleaseMs = now;
+  } else {
+    btnClickCount = 0;
+    handleBootDoubleClick();
+  }
+}
+
+void serviceButton() {
+  unsigned long now = millis();
+
+  if (factoryConfirmPending && (long)(factoryConfirmDeadlineMs - now) < 0) {
+    factoryConfirmPending = false;
+    uiDirty = true;
+    Serial.println("Factory reset confirmation timed out");
+  }
+
+  bool raw = (digitalRead(BTN_BOOT_PIN) == LOW);
+  if (raw != btnRawPressed) {
+    btnRawPressed = raw;
+    btnRawChangedMs = now;
+  }
+
+  if (raw != btnPressed && now - btnRawChangedMs >= btnDebounceMs) {
+    btnPressed = raw;
+
+    if (btnPressed) {
+      btnPressStartMs = now;
+    } else {
+      handleBootRelease(now, now - btnPressStartMs);
+    }
+  }
+
+  if (btnClickCount == 1 && !btnPressed && now - btnLastReleaseMs >= btnDoubleClickMs) {
+    btnClickCount = 0;
+    handleBootSingleClick();
   }
 }
 
@@ -532,85 +953,230 @@ String jsonEscape(String value) {
   return value;
 }
 
+/**********************************************************
+ * TIME ZONE TABLE
+ *
+ * Single source of truth: the firmware resolves names from
+ * this table and the web UI list is generated from it.
+ * POSIX TZ strings verified against IANA tz database.
+ **********************************************************/
+struct TzOption {
+  const char* label;
+  const char* region;
+  const char* keywords;
+  const char* posix;
+};
+
+const TzOption tzOptions[] = {
+  {"UTC-11 - American Samoa, Niue", "Pacific", "american samoa niue midway no daylight saving", "SST11"},
+  {"UTC-10 - Hawaii", "Americas / Pacific", "hawaii honolulu tahiti cook islands french polynesia no daylight saving", "HST10"},
+  {"UTC-9:30 - Marquesas Islands", "Pacific", "marquesas islands french polynesia", "<-0930>9:30"},
+  {"UTC-9 - Alaska", "Americas", "alaska anchorage juneau gambier", "AKST9AKDT,M3.2.0,M11.1.0"},
+  {"UTC-8 - USA/Canada Pacific", "Americas", "usa canada pacific california washington oregon british columbia vancouver los angeles seattle san francisco", "PST8PDT,M3.2.0,M11.1.0"},
+  {"UTC-7 - USA/Canada Mountain", "Americas", "usa canada mountain colorado alberta denver calgary salt lake city edmonton", "MST7MDT,M3.2.0,M11.1.0"},
+  {"UTC-7 - Arizona no DST", "Americas", "arizona phoenix sonora no daylight saving", "MST7"},
+  {"UTC-6 - USA/Canada Central", "Americas", "usa canada central texas illinois manitoba chicago dallas houston minneapolis winnipeg", "CST6CDT,M3.2.0,M11.1.0"},
+  {"UTC-6 - Mexico, Saskatchewan (no DST)", "Americas", "mexico mexico city monterrey guadalajara saskatchewan regina no daylight saving", "CST6"},
+  {"UTC-5 - USA/Canada Eastern", "Americas", "usa canada eastern florida new york ontario quebec toronto ottawa montreal miami atlanta boston", "EST5EDT,M3.2.0,M11.1.0"},
+  {"UTC-5 - Peru, Colombia, Ecuador, Caribbean (no DST)", "Americas", "peru lima colombia bogota ecuador quito jamaica panama cancun no daylight saving", "EST5"},
+  {"UTC-4 - Canada Atlantic", "Americas", "atlantic canada nova scotia new brunswick prince edward island halifax", "AST4ADT,M3.2.0,M11.1.0"},
+  {"UTC-4 - Caribbean, Bolivia, Venezuela (no DST)", "Americas", "puerto rico dominican republic haiti bolivia venezuela guyana barbados aruba no daylight saving", "AST4"},
+  {"UTC-4 - Chile (DST)", "Americas", "chile santiago", "<-04>4<-03>,M9.1.6/24,M4.1.6/24"},
+  {"UTC-3:30 - Newfoundland", "Americas", "newfoundland canada st johns", "NST3:30NDT,M3.2.0,M11.1.0"},
+  {"UTC-3 - Brazil, Argentina", "Americas", "brazil argentina uruguay buenos aires sao paulo rio de janeiro montevideo no daylight saving", "<-03>3"},
+  {"UTC-2 - Fernando de Noronha, South Georgia", "Atlantic", "fernando de noronha south georgia", "<-02>2"},
+  {"UTC-1 - Cape Verde (no DST)", "Atlantic", "cape verde cabo verde no daylight saving", "<-01>1"},
+  {"UTC-1 - Azores (DST)", "Atlantic", "azores portugal", "<-01>1<+00>,M3.5.0/0,M10.5.0/1"},
+  {"UTC - United Kingdom, Ireland, Portugal", "Europe / Atlantic", "uk united kingdom britain ireland portugal london dublin lisbon canary islands madeira faroe", "GMT0BST,M3.5.0/1,M10.5.0/2"},
+  {"UTC - Iceland, Ghana, Senegal", "Europe / Africa", "iceland reykjavik ghana accra senegal dakar sierra leone monrovia no daylight saving", "UTC0"},
+  {"UTC+1 - Czech Republic, Germany, France, Italy", "Europe", "czech republic prague germany berlin france paris italy rome spain madrid netherlands amsterdam belgium brussels austria vienna poland warsaw switzerland zurich sweden stockholm norway oslo denmark copenhagen hungary budapest slovakia croatia slovenia serbia", "CET-1CEST,M3.5.0,M10.5.0/3"},
+  {"UTC+1 - West Africa, Algeria (no DST)", "Africa", "west africa lagos nigeria algeria algiers tunisia tunis angola luanda cameroon chad niger no daylight saving", "WAT-1"},
+  {"UTC+2 - Finland, Ukraine, Greece (DST)", "Europe", "finland helsinki ukraine kyiv greece athens romania bucharest bulgaria sofia baltics estonia latvia lithuania", "EET-2EEST,M3.5.0/3,M10.5.0/4"},
+  {"UTC+2 - Egypt (DST)", "Africa / Middle East", "egypt cairo", "EET-2EEST,M4.5.5/0,M10.5.4/24"},
+  {"UTC+2 - South Africa, Kaliningrad (no DST)", "Africa / Europe", "south africa johannesburg cape town pretoria kaliningrad harare zimbabwe maputo lusaka no daylight saving", "SAST-2"},
+  {"UTC+3 - Turkey, Saudi Arabia, Moscow", "Europe / Middle East", "turkey istanbul saudi arabia riyadh qatar kuwait iraq moscow russia belarus minsk east africa nairobi kenya ethiopia tanzania madagascar no daylight saving", "<+03>-3"},
+  {"UTC+3:30 - Iran", "Middle East", "iran tehran no daylight saving", "<-0330>-3:30"},
+  {"UTC+4 - UAE, Oman, Georgia", "Middle East / Asia", "uae united arab emirates dubai abu dhabi oman muscat georgia tbilisi armenia yerevan azerbaijan baku samara no daylight saving", "<+04>-4"},
+  {"UTC+4:30 - Afghanistan", "Asia", "afghanistan kabul", "<+0430>-4:30"},
+  {"UTC+5 - Pakistan, Kazakhstan", "Asia", "pakistan karachi kazakhstan almaty uzbekistan tashkent tajikistan dushanbe yekaterinburg no daylight saving", "PKT-5"},
+  {"UTC+5:30 - India, Sri Lanka", "Asia", "india delhi mumbai kolkata chennai colombo sri lanka", "IST-5:30"},
+  {"UTC+5:45 - Nepal", "Asia", "nepal kathmandu", "<+0545>-5:45"},
+  {"UTC+6 - Bangladesh, Kazakhstan", "Asia", "bangladesh dhaka kazakhstan astana bishkek kyrgyzstan omsk no daylight saving", "<+06>-6"},
+  {"UTC+6:30 - Myanmar", "Asia", "myanmar yangon burma cocos islands", "<+0630>-6:30"},
+  {"UTC+7 - Thailand, Vietnam, Western Indonesia", "Asia", "thailand bangkok vietnam hanoi ho chi minh cambodia laos western indonesia jakarta krasnoyarsk novokuznetsk", "<+07>-7"},
+  {"UTC+8 - China, Singapore, Western Australia", "Asia / Australia", "china singapore malaysia philippines taiwan hong kong western australia perth beijing shanghai ulaanbaatar bali irkutsk no daylight saving", "CST-8"},
+  {"UTC+9 - Japan, South Korea", "Asia", "japan tokyo korea seoul yakutsk amur eastern indonesia no daylight saving", "JST-9"},
+  {"UTC+9:30 - Central Australia", "Australia", "central australia adelaide south australia broken hill", "ACST-9:30ACDT,M10.1.0,M4.1.0/3"},
+  {"UTC+9:30 - Darwin, Northern Territory (no DST)", "Australia", "darwin northern territory alice springs no daylight saving", "ACST-9:30"},
+  {"UTC+10 - Eastern Australia", "Australia / Pacific", "eastern australia sydney melbourne canberra hobart tasmania victoria new south wales", "AEST-10AEDT,M10.1.0,M4.1.0/3"},
+  {"UTC+10 - Queensland, Vladivostok (no DST)", "Australia / Asia", "queensland brisbane gold coast vladivostok khabarovsk no daylight saving", "AEST-10"},
+  {"UTC+10:30 - Lord Howe Island", "Australia", "lord howe island", "LHST-10:30LHDT-11,M10.1.0/2,M4.1.0/2"},
+  {"UTC+11 - Solomon Islands, New Caledonia", "Pacific", "solomon islands new caledonia vanuatu port vila no daylight saving", "<+11>-11"},
+  {"UTC+12 - New Zealand", "Pacific", "new zealand auckland wellington christchurch", "NZST-12NZDT,M9.5.0,M4.1.0/3"},
+  {"UTC+12 - Fiji, Kamchatka (no DST)", "Pacific / Asia", "fiji suva kamchatka marshall islands majuro tuvalu no daylight saving", "<+12>-12"},
+  {"UTC+12:45 - Chatham Islands", "Pacific", "chatham islands new zealand", "CHAST-12:45CHADT-13:45,M9.5.0/2:45,M4.1.0/3:45"},
+  {"UTC+13 - Samoa, Tonga", "Pacific", "samoa tonga apia nuku alofa no daylight saving", "<+13>-13"},
+  {"UTC+14 - Kiribati Line Islands", "Pacific", "kiribati kiritimati line islands", "<+14>-14"},
+  {"UTC", "Universal", "utc gmt zulu universal", "UTC0"},
+  {"Custom", "Advanced", "manual custom posix", ""},
+};
+
+const size_t tzOptionCount = sizeof(tzOptions) / sizeof(tzOptions[0]);
+
+struct TzAlias {
+  const char* from;
+  const char* to;
+};
+
+const TzAlias tzAliases[] = {
+  // Legacy labels from earlier firmware versions.
+  {"UTC-6 - USA/Canada Central, Mexico", "UTC-6 - USA/Canada Central"},
+  {"UTC-5 - USA/Canada Eastern, Caribbean", "UTC-5 - USA/Canada Eastern"},
+  {"UTC-4 - Canada Atlantic, Caribbean", "UTC-4 - Canada Atlantic"},
+  {"UTC-1 - Cape Verde, Azores", "UTC-1 - Cape Verde (no DST)"},
+  {"UTC+2 - Finland, Ukraine, Greece, Egypt, South Africa", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"UTC+12 - New Zealand, Fiji", "UTC+12 - New Zealand"},
+
+  // IANA time zone names.
+  {"Europe/Prague", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Berlin", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Paris", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Rome", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Madrid", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Amsterdam", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Brussels", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Vienna", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Warsaw", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Zurich", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Stockholm", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Oslo", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Copenhagen", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Budapest", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Bratislava", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Ljubljana", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Zagreb", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/Belgrade", "UTC+1 - Czech Republic, Germany, France, Italy"},
+  {"Europe/London", "UTC - United Kingdom, Ireland, Portugal"},
+  {"Europe/Dublin", "UTC - United Kingdom, Ireland, Portugal"},
+  {"Europe/Lisbon", "UTC - United Kingdom, Ireland, Portugal"},
+  {"Atlantic/Reykjavik", "UTC - Iceland, Ghana, Senegal"},
+  {"Europe/Helsinki", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Kyiv", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Kiev", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Athens", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Bucharest", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Sofia", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Riga", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Tallinn", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Vilnius", "UTC+2 - Finland, Ukraine, Greece (DST)"},
+  {"Europe/Moscow", "UTC+3 - Turkey, Saudi Arabia, Moscow"},
+  {"Europe/Istanbul", "UTC+3 - Turkey, Saudi Arabia, Moscow"},
+  {"America/New_York", "UTC-5 - USA/Canada Eastern"},
+  {"America/Toronto", "UTC-5 - USA/Canada Eastern"},
+  {"America/Detroit", "UTC-5 - USA/Canada Eastern"},
+  {"America/Chicago", "UTC-6 - USA/Canada Central"},
+  {"America/Winnipeg", "UTC-6 - USA/Canada Central"},
+  {"America/Denver", "UTC-7 - USA/Canada Mountain"},
+  {"America/Edmonton", "UTC-7 - USA/Canada Mountain"},
+  {"America/Los_Angeles", "UTC-8 - USA/Canada Pacific"},
+  {"America/Vancouver", "UTC-8 - USA/Canada Pacific"},
+  {"America/Phoenix", "UTC-7 - Arizona no DST"},
+  {"America/Mexico_City", "UTC-6 - Mexico, Saskatchewan (no DST)"},
+  {"America/Monterrey", "UTC-6 - Mexico, Saskatchewan (no DST)"},
+  {"America/Lima", "UTC-5 - Peru, Colombia, Ecuador, Caribbean (no DST)"},
+  {"America/Bogota", "UTC-5 - Peru, Colombia, Ecuador, Caribbean (no DST)"},
+  {"America/Halifax", "UTC-4 - Canada Atlantic"},
+  {"America/Puerto_Rico", "UTC-4 - Caribbean, Bolivia, Venezuela (no DST)"},
+  {"America/Santiago", "UTC-4 - Chile (DST)"},
+  {"America/Sao_Paulo", "UTC-3 - Brazil, Argentina"},
+  {"Africa/Lagos", "UTC+1 - West Africa, Algeria (no DST)"},
+  {"Africa/Cairo", "UTC+2 - Egypt (DST)"},
+  {"Africa/Johannesburg", "UTC+2 - South Africa, Kaliningrad (no DST)"},
+  {"Asia/Tehran", "UTC+3:30 - Iran"},
+  {"Asia/Dubai", "UTC+4 - UAE, Oman, Georgia"},
+  {"Asia/Kolkata", "UTC+5:30 - India, Sri Lanka"},
+  {"Asia/Kathmandu", "UTC+5:45 - Nepal"},
+  {"Asia/Dhaka", "UTC+6 - Bangladesh, Kazakhstan"},
+  {"Asia/Yangon", "UTC+6:30 - Myanmar"},
+  {"Asia/Bangkok", "UTC+7 - Thailand, Vietnam, Western Indonesia"},
+  {"Asia/Shanghai", "UTC+8 - China, Singapore, Western Australia"},
+  {"Asia/Singapore", "UTC+8 - China, Singapore, Western Australia"},
+  {"Asia/Hong_Kong", "UTC+8 - China, Singapore, Western Australia"},
+  {"Asia/Tokyo", "UTC+9 - Japan, South Korea"},
+  {"Australia/Adelaide", "UTC+9:30 - Central Australia"},
+  {"Australia/Darwin", "UTC+9:30 - Darwin, Northern Territory (no DST)"},
+  {"Australia/Sydney", "UTC+10 - Eastern Australia"},
+  {"Australia/Melbourne", "UTC+10 - Eastern Australia"},
+  {"Australia/Brisbane", "UTC+10 - Queensland, Vladivostok (no DST)"},
+  {"Australia/Lord_Howe", "UTC+10:30 - Lord Howe Island"},
+  {"Pacific/Auckland", "UTC+12 - New Zealand"},
+  {"Pacific/Chatham", "UTC+12:45 - Chatham Islands"},
+  {"Pacific/Fiji", "UTC+12 - Fiji, Kamchatka (no DST)"},
+  {"Pacific/Apia", "UTC+13 - Samoa, Tonga"},
+};
+
+const size_t tzAliasCount = sizeof(tzAliases) / sizeof(tzAliases[0]);
+
+String resolveTzLabel(String name) {
+  for (size_t i = 0; i < tzOptionCount; i++) {
+    if (name == tzOptions[i].label) return name;
+  }
+
+  for (size_t i = 0; i < tzAliasCount; i++) {
+    if (name == tzAliases[i].from) return String(tzAliases[i].to);
+  }
+
+  return "";
+}
+
 String posixTzForName(String name) {
-  if (name == "UTC-10 - Hawaii") return "HST10";
-  if (name == "UTC-9 - Alaska") return "AKST9AKDT,M3.2.0,M11.1.0";
-  if (name == "UTC-8 - USA/Canada Pacific") return "PST8PDT,M3.2.0,M11.1.0";
-  if (name == "UTC-7 - USA/Canada Mountain") return "MST7MDT,M3.2.0,M11.1.0";
-  if (name == "UTC-7 - Arizona no DST") return "MST7";
-  if (name == "UTC-6 - USA/Canada Central, Mexico") return "CST6CDT,M3.2.0,M11.1.0";
-  if (name == "UTC-5 - USA/Canada Eastern, Caribbean") return "EST5EDT,M3.2.0,M11.1.0";
-  if (name == "UTC-4 - Canada Atlantic, Caribbean") return "AST4ADT,M3.2.0,M11.1.0";
-  if (name == "UTC-3:30 - Newfoundland") return "NST3:30NDT,M3.2.0,M11.1.0";
-  if (name == "UTC-3 - Brazil, Argentina") return "<-03>3";
-  if (name == "UTC-1 - Cape Verde, Azores") return "<-01>1";
-  if (name == "UTC - United Kingdom, Ireland, Portugal") return "GMT0BST,M3.5.0/1,M10.5.0";
-  if (name == "UTC - Iceland, Ghana, Senegal") return "UTC0";
-  if (name == "UTC+1 - Czech Republic, Germany, France, Italy") return "CET-1CEST,M3.5.0,M10.5.0/3";
-  if (name == "UTC+2 - Finland, Ukraine, Greece, Egypt, South Africa") return "EET-2EEST,M3.5.0/3,M10.5.0/4";
-  if (name == "UTC+3 - Turkey, Saudi Arabia, Moscow") return "<+03>-3";
-  if (name == "UTC+4 - UAE, Oman, Georgia") return "<+04>-4";
-  if (name == "UTC+4:30 - Afghanistan") return "<+0430>-4:30";
-  if (name == "UTC+5 - Pakistan, Kazakhstan") return "PKT-5";
-  if (name == "UTC+5:30 - India, Sri Lanka") return "IST-5:30";
-  if (name == "UTC+5:45 - Nepal") return "<+0545>-5:45";
-  if (name == "UTC+6 - Bangladesh, Kazakhstan") return "<+06>-6";
-  if (name == "UTC+6:30 - Myanmar") return "<+0630>-6:30";
-  if (name == "UTC+7 - Thailand, Vietnam, Western Indonesia") return "<+07>-7";
-  if (name == "UTC+8 - China, Singapore, Western Australia") return "CST-8";
-  if (name == "UTC+9 - Japan, South Korea") return "JST-9";
-  if (name == "UTC+9:30 - Central Australia") return "ACST-9:30ACDT,M10.1.0,M4.1.0/3";
-  if (name == "UTC+10 - Eastern Australia") return "AEST-10AEDT,M10.1.0,M4.1.0/3";
-  if (name == "UTC+11 - Solomon Islands, New Caledonia") return "<+11>-11";
-  if (name == "UTC+12 - New Zealand, Fiji") return "NZST-12NZDT,M9.5.0,M4.1.0/3";
-  if (name == "UTC+13 - Samoa, Tonga") return "<+13>-13";
-  if (name == "UTC+14 - Kiribati Line Islands") return "<+14>-14";
-  if (name == "UTC") return "UTC0";
   if (name == "Custom") return "";
 
-  if (name == "Europe/Prague") return "CET-1CEST,M3.5.0,M10.5.0/3";
-  if (name == "Europe/London") return "GMT0BST,M3.5.0/1,M10.5.0";
-  if (name == "Europe/Berlin") return "CET-1CEST,M3.5.0,M10.5.0/3";
-  if (name == "America/New_York") return "EST5EDT,M3.2.0,M11.1.0";
-  if (name == "America/Chicago") return "CST6CDT,M3.2.0,M11.1.0";
-  if (name == "America/Denver") return "MST7MDT,M3.2.0,M11.1.0";
-  if (name == "America/Los_Angeles") return "PST8PDT,M3.2.0,M11.1.0";
-  if (name == "America/Phoenix") return "MST7";
-  if (name == "Asia/Tokyo") return "JST-9";
-  if (name == "Australia/Sydney") return "AEST-10AEDT,M10.1.0,M4.1.0/3";
-  if (name == "UTC") return "UTC0";
+  for (size_t i = 0; i < tzOptionCount; i++) {
+    if (name == tzOptions[i].label) return String(tzOptions[i].posix);
+  }
+
   return "";
+}
+
+String tzOptionsJson() {
+  String out;
+  out.reserve(tzOptionCount * 200);
+  out += '[';
+
+  for (size_t i = 0; i < tzOptionCount; i++) {
+    if (i > 0) out += ',';
+    out += "{\"label\":\"";
+    out += jsonEscape(String(tzOptions[i].label));
+    out += "\",\"region\":\"";
+    out += jsonEscape(String(tzOptions[i].region));
+    out += "\",\"keywords\":\"";
+    out += jsonEscape(String(tzOptions[i].keywords));
+    out += "\",\"posix\":\"";
+    out += jsonEscape(String(tzOptions[i].posix));
+    out += "\"}";
+  }
+
+  out += ']';
+  return out;
 }
 
 void normalizeTimeZoneConfig() {
   cfg.tzName.trim();
   cfg.tzPosix.trim();
 
-  if (cfg.tzName == "Europe/Prague" || cfg.tzName == "Europe/Berlin") {
-    cfg.tzName = "UTC+1 - Czech Republic, Germany, France, Italy";
-  } else if (cfg.tzName == "Europe/London") {
-    cfg.tzName = "UTC - United Kingdom, Ireland, Portugal";
-  } else if (cfg.tzName == "America/New_York") {
-    cfg.tzName = "UTC-5 - USA/Canada Eastern, Caribbean";
-  } else if (cfg.tzName == "America/Chicago") {
-    cfg.tzName = "UTC-6 - USA/Canada Central, Mexico";
-  } else if (cfg.tzName == "America/Denver") {
-    cfg.tzName = "UTC-7 - USA/Canada Mountain";
-  } else if (cfg.tzName == "America/Los_Angeles") {
-    cfg.tzName = "UTC-8 - USA/Canada Pacific";
-  } else if (cfg.tzName == "America/Phoenix") {
-    cfg.tzName = "UTC-7 - Arizona no DST";
-  } else if (cfg.tzName == "Asia/Tokyo") {
-    cfg.tzName = "UTC+9 - Japan, South Korea";
-  } else if (cfg.tzName == "Australia/Sydney") {
-    cfg.tzName = "UTC+10 - Eastern Australia";
-  }
-
   if (cfg.tzName.isEmpty()) {
     cfg.tzName = defaultTzName;
   }
 
   if (cfg.tzName != "Custom") {
+    String resolved = resolveTzLabel(cfg.tzName);
+    if (resolved.isEmpty()) {
+      cfg.tzName = defaultTzName;
+    } else {
+      cfg.tzName = resolved;
+    }
+
     String mapped = posixTzForName(cfg.tzName);
     if (!mapped.isEmpty()) {
       cfg.tzPosix = mapped;
@@ -670,7 +1236,7 @@ a.danger{color:#ff453a;}
 label{display:block;margin-top:10px;}
 .small{color:#aaa;font-size:14px;line-height:1.4;}
 .status{color:#aaa;font-size:13px;min-height:18px;margin-top:6px;}
-.suggestions{display:none;background:#2c2c2e;border:1px solid #444;border-radius:10px;margin-top:-4px;margin-bottom:10px;overflow:hidden;}
+.suggestions{display:none;background:#2c2c2e;border:1px solid #444;border-radius:10px;margin-top:-4px;margin-bottom:10px;max-height:320px;overflow-y:auto;}
 .suggestion{padding:10px 12px;border-bottom:1px solid #3a3a3c;cursor:pointer;word-break:break-word;}
 .suggestion:last-child{border-bottom:none;}
 .suggestion:hover{background:#3a3a3c;}
@@ -769,42 +1335,7 @@ function togglePassword(id,button){
 }
 
 
-const tzOptions=[
-  {label:'UTC-10 - Hawaii',region:'Americas / Pacific',keywords:'hawaii honolulu pacific',posix:'HST10'},
-  {label:'UTC-9 - Alaska',region:'Americas',keywords:'alaska anchorage',posix:'AKST9AKDT,M3.2.0,M11.1.0'},
-  {label:'UTC-8 - USA/Canada Pacific',region:'Americas',keywords:'usa canada pacific california washington oregon british columbia vancouver los angeles seattle',posix:'PST8PDT,M3.2.0,M11.1.0'},
-  {label:'UTC-7 - USA/Canada Mountain',region:'Americas',keywords:'usa canada mountain colorado alberta denver calgary',posix:'MST7MDT,M3.2.0,M11.1.0'},
-  {label:'UTC-7 - Arizona no DST',region:'Americas',keywords:'arizona phoenix no daylight saving',posix:'MST7'},
-  {label:'UTC-6 - USA/Canada Central, Mexico',region:'Americas',keywords:'usa canada mexico central texas illinois manitoba chicago mexico city',posix:'CST6CDT,M3.2.0,M11.1.0'},
-  {label:'UTC-5 - USA/Canada Eastern, Caribbean',region:'Americas',keywords:'usa canada eastern florida new york ontario quebec caribbean cuba jamaica',posix:'EST5EDT,M3.2.0,M11.1.0'},
-  {label:'UTC-4 - Canada Atlantic, Caribbean',region:'Americas',keywords:'atlantic canada nova scotia new brunswick puerto rico dominican republic caribbean',posix:'AST4ADT,M3.2.0,M11.1.0'},
-  {label:'UTC-3:30 - Newfoundland',region:'Americas',keywords:'newfoundland canada st johns',posix:'NST3:30NDT,M3.2.0,M11.1.0'},
-  {label:'UTC-3 - Brazil, Argentina',region:'Americas',keywords:'brazil argentina uruguay chile greenland buenos aires sao paulo rio',posix:'<-03>3'},
-  {label:'UTC-1 - Cape Verde, Azores',region:'Atlantic',keywords:'cape verde azores cabo verde',posix:'<-01>1'},
-  {label:'UTC - United Kingdom, Ireland, Portugal',region:'Europe / Atlantic',keywords:'uk united kingdom britain ireland portugal london dublin lisbon daylight saving',posix:'GMT0BST,M3.5.0/1,M10.5.0'},
-  {label:'UTC - Iceland, Ghana, Senegal',region:'Europe / Africa',keywords:'iceland ghana senegal morocco no daylight saving',posix:'UTC0'},
-  {label:'UTC+1 - Czech Republic, Germany, France, Italy',region:'Europe',keywords:'czech republic germany france italy spain netherlands belgium austria poland central europe',posix:'CET-1CEST,M3.5.0,M10.5.0/3'},
-  {label:'UTC+2 - Finland, Ukraine, Greece, Egypt, South Africa',region:'Europe / Africa',keywords:'finland ukraine greece baltics egypt south africa eastern europe',posix:'EET-2EEST,M3.5.0/3,M10.5.0/4'},
-  {label:'UTC+3 - Turkey, Saudi Arabia, Moscow',region:'Europe / Middle East',keywords:'turkey saudi arabia qatar kuwait iraq moscow russia east africa',posix:'<+03>-3'},
-  {label:'UTC+4 - UAE, Oman, Georgia',region:'Middle East / Asia',keywords:'uae united arab emirates dubai oman georgia armenia azerbaijan',posix:'<+04>-4'},
-  {label:'UTC+4:30 - Afghanistan',region:'Asia',keywords:'afghanistan kabul',posix:'<+0430>-4:30'},
-  {label:'UTC+5 - Pakistan, Kazakhstan',region:'Asia',keywords:'pakistan kazakhstan uzbekistan tajikistan',posix:'PKT-5'},
-  {label:'UTC+5:30 - India, Sri Lanka',region:'Asia',keywords:'india sri lanka delhi mumbai kolkata colombo',posix:'IST-5:30'},
-  {label:'UTC+5:45 - Nepal',region:'Asia',keywords:'nepal kathmandu',posix:'<+0545>-5:45'},
-  {label:'UTC+6 - Bangladesh, Kazakhstan',region:'Asia',keywords:'bangladesh kazakhstan bhutan dhaka almaty',posix:'<+06>-6'},
-  {label:'UTC+6:30 - Myanmar',region:'Asia',keywords:'myanmar yangon burma',posix:'<+0630>-6:30'},
-  {label:'UTC+7 - Thailand, Vietnam, Western Indonesia',region:'Asia',keywords:'thailand vietnam cambodia laos western indonesia bangkok jakarta',posix:'<+07>-7'},
-  {label:'UTC+8 - China, Singapore, Western Australia',region:'Asia / Australia',keywords:'china singapore malaysia philippines taiwan hong kong western australia perth beijing',posix:'CST-8'},
-  {label:'UTC+9 - Japan, South Korea',region:'Asia',keywords:'japan korea south korea tokyo seoul',posix:'JST-9'},
-  {label:'UTC+9:30 - Central Australia',region:'Australia',keywords:'central australia adelaide darwin south australia northern territory',posix:'ACST-9:30ACDT,M10.1.0,M4.1.0/3'},
-  {label:'UTC+10 - Eastern Australia',region:'Australia / Pacific',keywords:'eastern australia sydney melbourne brisbane tasmania',posix:'AEST-10AEDT,M10.1.0,M4.1.0/3'},
-  {label:'UTC+11 - Solomon Islands, New Caledonia',region:'Pacific',keywords:'solomon islands new caledonia vanuatu',posix:'<+11>-11'},
-  {label:'UTC+12 - New Zealand, Fiji',region:'Pacific',keywords:'new zealand fiji auckland wellington',posix:'NZST-12NZDT,M9.5.0,M4.1.0/3'},
-  {label:'UTC+13 - Samoa, Tonga',region:'Pacific',keywords:'samoa tonga',posix:'<+13>-13'},
-  {label:'UTC+14 - Kiribati Line Islands',region:'Pacific',keywords:'kiribati line islands kiritimati',posix:'<+14>-14'},
-  {label:'UTC',region:'Universal',keywords:'utc gmt zulu universal',posix:'UTC0'},
-  {label:'Custom',region:'Advanced',keywords:'manual custom posix',posix:''}
-];
+const tzOptions=%TZ_OPTIONS_JSON%;
 
 function setTimeZone(option){
   const name=document.getElementById('tz_name');
@@ -817,14 +1348,14 @@ function setTimeZone(option){
   document.getElementById('tz_suggestions').style.display='none';
 }
 
-function renderTimeZoneSuggestions(){
+function renderTimeZoneSuggestions(query){
   const input=document.getElementById('tz_name');
   const box=document.getElementById('tz_suggestions');
-  const q=input.value.trim().toLowerCase();
+  const q=(query===undefined?input.value:query).trim().toLowerCase();
   const matches=tzOptions.filter(o=>{
     const text=(o.label+' '+o.region+' '+o.keywords+' '+o.posix).toLowerCase();
     return !q||text.includes(q);
-  }).slice(0,35);
+  });
   box.innerHTML='';
 
   matches.forEach(option=>{
@@ -861,8 +1392,11 @@ function setupTimeZoneAutocomplete(){
     posix.readOnly=false;
   }
 
-  input.addEventListener('focus',renderTimeZoneSuggestions);
-  input.addEventListener('input',renderTimeZoneSuggestions);
+  input.addEventListener('focus',()=>{
+    input.select();
+    renderTimeZoneSuggestions('');
+  });
+  input.addEventListener('input',()=>renderTimeZoneSuggestions());
 }
 
 async function startWps(){
@@ -958,6 +1492,7 @@ window.addEventListener('load',setupTimeZoneAutocomplete);
   page.replace("%PRN_SERIAL%", htmlEscape(cfg.printerSerial));
   page.replace("%TZ_NAME%", htmlEscape(cfg.tzName));
   page.replace("%TZ_POSIX%", htmlEscape(cfg.tzPosix));
+  page.replace("%TZ_OPTIONS_JSON%", tzOptionsJson());
   page.replace("%BRIGHT_PCT%", String(cfg.brightness));
   page.replace("%DIM_PCT%", String(cfg.dimBrightness));
   page.replace("%DIM_SEC%", String(cfg.dimTimeoutSec));
@@ -1014,6 +1549,7 @@ a{color:#00AE42;text-decoration:none;}
 
   addRow("Firmware", FW_VERSION);
   addRow("Mode", portalMode ? "AP Portal" : "WiFi Client");
+  addRow("Demo", demoMode ? String("ON - ") + demoStageNames[demoStage] : "Off");
   addRow("WiFi", WiFi.status() == WL_CONNECTED ? "Connected" : "Disconnected");
   addRow("IP", WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString());
   addRow("RSSI", WiFi.status() == WL_CONNECTED ? String(WiFi.RSSI()) + " dBm" : "-");
@@ -1183,9 +1719,7 @@ a{display:block;color:#00AE42;text-decoration:none;margin-top:18px;}
 void handleFactoryResetConfirm() {
   if (!requireWebAccess(true)) return;
 
-  prefs.begin("cbm", false);
-  prefs.clear();
-  prefs.end();
+  clearStoredConfig();
 
   server.send(200, "text/html", "<h2>Factory reset done.</h2><p>Restarting...</p>");
   delay(1200);
@@ -2273,6 +2807,8 @@ String portalAccessText() {
 }
 
 String serviceStatusTitle() {
+  if (factoryConfirmPending) return "Factory Reset";
+  if (demoMode) return "";
   if (otaActive) return "OTA Update";
   if (wpsActive) return "WPS Setup";
   if (portalMode) return "Connect to";
@@ -2285,6 +2821,7 @@ String serviceStatusTitle() {
 }
 
 String serviceStatusDetail() {
+  if (factoryConfirmPending) return "Press button\nto confirm";
   if (otaActive) return String(otaProgress) + "%";
   if (wpsActive) return "Press router\nWPS button";
   if (portalMode) return portalAccessText();
@@ -2311,6 +2848,7 @@ String statusText() {
     return String("WPS ") + String(secs) + "s";
   }
   if (portalMode) return "Setup";
+  if (factoryConfirmPending) return "Confirm";
   if (serviceTitle.length() > 0) return otaActive ? "OTA Update" : "Service";
 
   if (finishDisplayActive()) return "Finish";
@@ -2415,6 +2953,7 @@ uint8_t backlightTargetPercent(unsigned long now) {
   if (blOverridePct >= 0) return (uint8_t)blOverridePct;
 
   bool active = portalMode || wpsActive || otaActive ||
+                factoryConfirmPending ||
                 finishDisplayActive() ||
                 data.status == "failed" ||
                 objectDetection() ||
@@ -2837,7 +3376,9 @@ void updateUi() {
   lv_arc_set_value(progress_arc, animatedArcValue(arcValue, smoothArc));
   lv_obj_set_style_arc_color(progress_arc, arcColor, LV_PART_INDICATOR);
 
-  lv_label_set_text(status_label, statusText().c_str());
+  String statusLine = statusText();
+  if (demoMode) statusLine += " DEMO";
+  lv_label_set_text(status_label, statusLine.c_str());
   setTempRowVisible(false);
 
   if (serviceActive) {
@@ -3029,6 +3570,7 @@ void setupDisplay() {
  **********************************************************/
 void setup() {
   Serial.begin(115200);
+  pinMode(BTN_BOOT_PIN, INPUT_PULLUP);
   delay(800);
 
   setupDisplay();
@@ -3088,7 +3630,9 @@ void setup() {
  **********************************************************/
 void loop() {
   serviceWps();
+  serviceButton();
   handleSerialCommands();
+  serviceDemo();
   serviceBacklight();
 
   uint32_t now = millis();
@@ -3097,7 +3641,7 @@ void loop() {
 
   server.handleClient();
 
-  if (!otaActive) {
+  if (!otaActive && !demoMode) {
     serviceMqtt();
   }
 

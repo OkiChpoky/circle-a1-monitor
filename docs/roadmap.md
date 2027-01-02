@@ -94,7 +94,7 @@ the external spool).
   hardware fade (LAC) so steps stay smooth while `loop()` is busy with LVGL/SPI
   (`0.14.1`). Done in `0.14.0`;
   wiring/hardware verification still pending (BL → GPIO 5 via transistor).
-- [ ] **Interactive WPS trigger / BOOT button actions (GPIO9).** Board is an
+- [x] **Interactive WPS trigger / BOOT button actions (GPIO9).** Board is an
   ESP32-C3 SuperMini: `RST` is the EN pin (hardware reset, not readable), only
   `BOOT` (GPIO9, active-low strapping pin; held at reset it enters download
   mode) can be used. Debounced polling in `loop()`.
@@ -104,24 +104,31 @@ the external spool).
   - Double press: manual WPS.
   - Long press (3 s): restart; very long (8–10 s): factory reset with on-screen
     confirmation.
-  - Replaces the generic "interactive WPS trigger" idea.
-- [ ] **Time zone list: single source of truth and corrections.** Currently the
-  list is duplicated in JS `tzOptions` and firmware `posixTzForName()` (a name
-  missing from the C++ map resets to the default UTC+1). Move to one table in
-  firmware (label, POSIX, region, search keywords) and generate the web UI list
-  from it.
+  - Done in `0.16.0` (short press, double press, 3 s restart, 8 s factory
+    reset confirmation with 10 s timeout; display wakes/resets the dim timer).
+- [x] **Time zone list: single source of truth and corrections.** The list was
+  duplicated in JS `tzOptions` and firmware `posixTzForName()`; a name missing
+  from the C++ map reset to the default UTC+1. Replaced with one `tzOptions`
+  table in firmware (label, region, keywords, POSIX) and the web UI list is
+  generated from it (`%TZ_OPTIONS_JSON%`); legacy labels and IANA names are
+  resolved through `tzAliases`.
   - Split wrong merged DST/no-DST entries: UTC+2 Finland/Ukraine/Greece vs Egypt
     (DST back since 2023) vs South Africa; UTC-6 USA/Canada vs Mexico (no DST
-    since 2022, border cities excepted); UTC-1 Cape Verde vs Azores DST; UTC-4
-    Atlantic Canada vs Caribbean; UTC+12 New Zealand vs Fiji (no DST); UTC+10
-    Eastern Australia vs Queensland; UTC-5 Eastern vs Caribbean no DST.
-  - Add missing zones: UTC-11, UTC-2, UTC-9:30, UTC+10:30, UTC+12:45, UTC+1
-    West Africa/Algeria no DST, UTC+2 Kaliningrad no DST, UTC+3 East Africa,
-    etc. Verify POSIX strings against IANA tz data.
-  - Fix the web UI picker: focusing the field that holds the current label
-    filters suggestions down to that single entry (so only UTC+1 is
-    selectable); show the full list on focus, filter only while typing and
-    recheck the 35-item cap.
+    since 2022); UTC-1 Cape Verde vs Azores DST; UTC-4 Atlantic Canada vs
+    Caribbean; UTC+4 Chile; UTC+12 New Zealand vs Fiji (no DST); UTC+10 Eastern
+    Australia vs Queensland; UTC-5 Eastern vs Caribbean no DST; UTC+9:30
+    Adelaide vs Darwin.
+  - Added missing zones: UTC-11, UTC-2, UTC-9:30, UTC+3:30 Iran, UTC+10:30 Lord
+    Howe, UTC+12:45 Chatham, UTC+1 West Africa, UTC+2 Kaliningrad, UTC+5
+    Pakistan/Kazakhstan, plus city/country keywords for search.
+  - Fixed existing POSIX bugs: UK/Ireland/Portugal string was 1 h off at the
+    end of October (`GMT0BST,M3.5.0/1,M10.5.0/2`). All strings validated
+    against IANA tz data on 3-hour samples across 2027–2028.
+  - Fixed the web UI picker: focusing the field that holds the current label
+    filtered suggestions down to that single entry (only UTC+1 was
+    selectable); now focus selects the text and shows the full scrollable list,
+    filtering only while typing.
+  - Done in `0.15.0`.
 - [ ] **Exit portal mode when WiFi comes back.** If the station reconnects after
   `startPortal()`, `portalMode` stays `true`: the AP is never stopped and
   `setupTime()` / `setupOta()` / the printer connection never start. Add a
@@ -157,15 +164,15 @@ the external spool).
   part of the repository.
 - [ ] **CI build and release automation** (compile on push, produce merged
   image, update `web-installer/manifest.json`).
-- [ ] **Serial-only demo mode.** `demo on|off|next` serial commands toggle an
+- [x] **Serial-only demo mode.** `demo on|off|next` serial commands toggle an
   in-memory demo flag (not persisted in NVS, no web UI). A simulated
-  `PrinterData` timeline cycles through Ready/clock, Preparing phases, Printing
-  0→100% (smooth arc, detail slides), Paused, object detection, Failed with an
-  error code, Finish (30 s), Offline and back to Ready. While active the MQTT
-  connection is not started, and the service-screen override is bypassed so
-  simulated states render; show a `DEMO` marker on screen and in Diagnostics.
-  Use case: UI debugging and README/web-installer screenshots without a
-  printer.
+  `PrinterData` timeline cycles through Ready/clock, Preparing phases (bed
+  preheat, bed leveling), Printing 0→45% (smooth arc, detail slides, finish
+  time), Paused, object detection, Failed with an error code, Finish (30 s),
+  Offline and back to Ready. While active the MQTT connection is not started
+  and the service-screen override is bypassed so simulated states render; the
+  display shows a `DEMO` suffix and Diagnostics reports the current stage.
+  Done in `0.17.0`.
 - [ ] **Clean up dead code** (`%FW_VERSION%` placeholder has no matching token
   in the page markup).
 - [ ] **Publish first fork release** (`0.12.x` merged binary + web installer

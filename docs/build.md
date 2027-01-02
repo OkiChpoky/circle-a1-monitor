@@ -104,7 +104,7 @@ Partition layout (`huge_app`): `nvs` at `0x9000` (20 KB), `otadata` at `0xE000`
   entry from the `3.3.13` `toolsDependencies` in the cached
   `~/.arduino15/package_esp32_index.json`, and the libraries can be cloned
   from the repositories above. Building does not need those Arduino indexes.
-- Reference build (`0.14.1`, ESP32 core 3.3.13, direct Bambu MQTT/TLS, PWM
-  backlight): 1,769,421 bytes flash (56% of the `huge_app` partition), 149,412
-  bytes static RAM (45%), 178,268 bytes left for local variables (~178 KB heap
+- Reference build (`0.17.0`, ESP32 core 3.3.13, direct Bambu MQTT/TLS, PWM
+  backlight): 1,777,077 bytes flash (56% of the `huge_app` partition), 149,444
+  bytes static RAM (45%), 178,236 bytes left for local variables (~178 KB heap
   after LVGL/TLS).
